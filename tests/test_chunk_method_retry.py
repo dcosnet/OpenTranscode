@@ -27,9 +27,11 @@ from unittest.mock import MagicMock
 
 import pytest
 from conftest import capture_signal
+from conftest import load_program_module
 
 
 OPENTRANSCODE_PATH = Path(__file__).resolve().parent.parent / "open-transcode.py"
+
 
 
 def _load_opentranscode_module():
@@ -168,7 +170,9 @@ class TestY4mBreakPatternInErrorTable:
         src = Path(OPENTRANSCODE_PATH).read_text()
         # Find the v6-03 SUMMARY block check and verify it's guarded by
         # the y4m break exclusion.
-        assert '"Failed to read y4m frame delimiter" not in stderr_full' in src, \
+        # The guard scans combined_out (stderr + stdout) — broader than
+        # stderr alone, since FRAME MISMATCH dumps land in stdout.
+        assert '"Failed to read y4m frame delimiter" not in combined_out' in src, \
             "v6-03 SUMMARY block diagnostic must be guarded by y4m break exclusion"
 
     def test_vs_plugin_probe_in_source(self, opentranscode_module):
@@ -500,7 +504,7 @@ class TestVSPluginProbe:
         # legitimately report it and break the hermetic expectation.
         monkeypatch.setenv("HOME", str(tmp_path))
         monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "share"))
-        import opentranscode.env_probe as _ep
+        _ep = load_program_module()
         monkeypatch.setattr(_ep.site, "getusersitepackages",
                             lambda: str(tmp_path / "site-packages"))
         monkeypatch.setattr(_ep.site, "getsitepackages", lambda: [])
@@ -552,7 +556,7 @@ class TestCLIChunkMethodFlag:
         if parser is None:
             # The launcher script doesn't have build_parser; test the package's
             # cli module instead
-            from opentranscode.cli import build_parser
+            build_parser = load_program_module().build_parser
             parser = build_parser()
 
         # Valid values
@@ -565,9 +569,9 @@ class TestCLIChunkMethodFlag:
     def test_chunk_method_rejects_invalid_value(self, opentranscode_module):
         """Invalid --chunk-method values should be rejected by argparse."""
         try:
-            from opentranscode.cli import build_parser
+            build_parser = load_program_module().build_parser
         except ImportError:
-            pytest.skip("opentranscode.cli not importable (PySide6 missing)")
+            pytest.skip("open_transcode.cli not importable (PySide6 missing)")
 
         parser = build_parser()
         with pytest.raises(SystemExit):

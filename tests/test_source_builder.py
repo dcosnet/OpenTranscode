@@ -20,8 +20,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from opentranscode.distro_probe import DistroProfile, detect_distro
-from opentranscode.source_builder import BUILD_DEPS_BY_FAMILY, build_dep_plan
+from conftest import load_program_module
+
+_m = load_program_module()
+DistroProfile = _m.DistroProfile
+detect_distro = _m.detect_distro
+BUILD_DEPS_BY_FAMILY = _m.BUILD_DEPS_BY_FAMILY
+build_dep_plan = _m.build_dep_plan
 
 
 def _profile(family):
@@ -77,7 +82,7 @@ class TestBuildDepPlan:
 
 class TestPluginProbeSeesGitStack:
     def test_probe_discovers_user_site_plugins(self, tmp_path, monkeypatch):
-        import opentranscode.env_probe as ep
+        ep = load_program_module()
 
         plugins = tmp_path / "site-packages" / "vapoursynth" / "plugins"
         plugins.mkdir(parents=True)
@@ -89,7 +94,7 @@ class TestPluginProbeSeesGitStack:
         assert "bestsource" in ep._probe_vs_source_plugins()
 
     def test_av1an_env_carries_fresh_stack(self, tmp_path, monkeypatch):
-        import opentranscode.env_probe as ep
+        ep = load_program_module()
 
         vs_dir = tmp_path / "site-packages" / "vapoursynth"
         vs_dir.mkdir(parents=True)
@@ -104,7 +109,7 @@ class TestPluginProbeSeesGitStack:
         assert str(tmp_path / "site-packages") in env["PYTHONPATH"]
 
     def test_av1an_env_without_git_stack_unchanged(self, tmp_path, monkeypatch):
-        import opentranscode.env_probe as ep
+        ep = load_program_module()
 
         monkeypatch.setattr(ep.site, "getusersitepackages",
                             lambda: str(tmp_path / "empty"))
@@ -128,7 +133,7 @@ class TestRebuildButtonAlwaysEnabled:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtWidgets import QApplication
 
-        from opentranscode.ui_window import OpenCodecMaster
+        OpenCodecMaster = load_program_module().OpenCodecMaster
 
         app = QApplication.instance() or QApplication([])
         window = OpenCodecMaster()
@@ -153,10 +158,3 @@ class TestLauncherParity:
     def test_launcher_worker_builds_bestsource(self, opentranscode_module):
         assert hasattr(opentranscode_module.SourceBuildWorker,
                        "_build_bestsource")
-
-    def test_launcher_plan_matches_package(self):
-        from opentranscode.source_builder import build_dep_plan as pkg_plan
-        plan_l = build_dep_plan(_profile("arch"))
-        plan_p = pkg_plan(_profile("arch"))
-        assert plan_l.packages == plan_p.packages
-        assert plan_l.install_cmd == plan_p.install_cmd

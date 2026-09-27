@@ -1,10 +1,16 @@
 # OpenTranscode
 
 **Open-source batch video transcoder for Linux.** Encodes folders of video
-files to AV1 / VP9 / HEVC with configurable audio codecs, resolution
-scaling, and source-file management. Built on ffmpeg (default) with an
+files to AV1 / VP9 / HEVC / Theora with configurable audio codecs,
+resolution scaling, and source-file management. Built on ffmpeg (default) with an
 optional av1an chunk-parallel path for users with a working VapourSynth
 setup. NVIDIA GPU (NVENC) encoding is used automatically when available.
+
+The application is a single self-contained file — `open-transcode.py`.
+Everything (codec profiles, encoder worker, environment probe, UI,
+rebuild-from-git builder) is inlined in it; run it with nothing but
+Python + PySide6 on the box. The source file is the source of truth;
+this README describes it.
 
 - **Default encoder**: ffmpeg + libsvtav1 (reliable across distros)
 - **GPU encoder**: NVENC (hevc_nvenc / av1_nvenc) auto-detected with a
@@ -13,8 +19,13 @@ setup. NVIDIA GPU (NVENC) encoding is used automatically when available.
 - **Self-sufficient rebuild**: the always-enabled REBUILD FROM GIT
   button installs its own build dependencies (distro-aware), then builds
   VapourSynth + BestSource + av1an into `~/.local` / `~/.cargo`
-- **Codecs**: AV1 (SVT-AV1), VP9, x265 (HEVC) video; Opus, Vorbis, FLAC, IAMF audio
-- **Containers**: MKV, WebM, MP4
+- **Codecs**: AV1 (SVT-AV1), VP9, x265 (HEVC), Theora (OGV) video; Opus,
+  Vorbis, FLAC, IAMF audio
+- **Containers**: MKV, WebM, MP4, OGV (Ogg)
+- **Title scrubbing**: output names drop the source release's stale
+  codec/container tags (`Movie.x264.1080p.x265-GRP` → `Movie.1080p.
+  WEBRip.GRP_archived.mkv`) — a title that still says x264/webm on an
+  AV1/Opus/MKV output misdescribes the archive
 - **Resolution**: Original or scaled (16:9, 21:9, 32:9 presets from 480p to 4K)
 - **Skip-existing**: Probes output with ffprobe; skips files whose codec matches
 - **Audio normalization**: Per-file loudness analysis with volume gain
@@ -25,7 +36,8 @@ setup. NVIDIA GPU (NVENC) encoding is used automatically when available.
 
 - Linux (POSIX)
 - Python ≥ 3.12
-- ffmpeg (with libsvtav1, libvpx, libx265, libopus, libvorbis, flac)
+- ffmpeg (with libsvtav1, libvpx, libx265, libopus, libvorbis, flac;
+  libtheora only for the OGV output target)
 - ffprobe
 - PySide6 (for the GUI)
 - Optional: NVIDIA GPU + driver for NVENC hardware encoding
@@ -33,35 +45,20 @@ setup. NVIDIA GPU (NVENC) encoding is used automatically when available.
 
 ## Quick start
 
-### Install as a package (recommended)
-
 ```bash
-cd /path/to/opentranscode
-pip install -e .
-
-opentranscode                        # launch the GUI
-python -m opentranscode --version    # → opentranscode 4.6.0
-python -m opentranscode --help
+python open-transcode.py             # launches the GUI — that's it
 ```
 
-### Run the launcher script (backwards compat)
-
-```bash
-python open-transcode.py             # launches the GUI
-```
-
-### Verify environment without encoding
-
-```bash
-opentranscode --dry-run              # probe + smoke test, no encode
-opentranscode --verify-only FILE.mkv # re-verify an existing output
-```
+CLI entry points (`--version`, `--dry-run`, `--verify-only`, flag
+overrides) are library access on the inlined `main()` /
+`build_parser()` — the script itself opens the GUI directly and
+ignores arguments.
 
 ## Usage
 
 ### Encode engine (GPU vs CPU)
 
-The ENGINE selector (UI) or `--engine` flag picks the video encoder:
+The ENGINE selector (UI) picks the video encoder:
 
 - **Auto (default)** — uses the NVENC hardware encoder for the selected
   codec family when the environment probe's *live encode test* proved it
@@ -90,7 +87,7 @@ a ffmpeg build can list `hevc_nvenc` while the installed NVIDIA driver is
 too old for the NVENC API version it was compiled against (e.g. "Driver
 does not support the required nvenc API version. Required: 13.1 Found:
 13.0") — in that case the probe reports the exact driver fix and encoding
-stays on the CPU. `opentranscode --dry-run` prints the GPU verdict.
+stays on the CPU. The startup log prints the GPU verdict.
 
 #### When NVENC is "present but NOT usable" (driver / ffmpeg API mismatch)
 
@@ -128,9 +125,27 @@ skipped. Detection uses ffprobe — verifies `codec_name` for both video
 and audio streams, plus resolution when scaling is requested.
 
 ```bash
-opentranscode                       # skip-existing ON (default)
-opentranscode --force-reencode      # re-encode everything
+# flag handling lives in the inlined build_parser()/main()
+# (library access); the GUI reflects the same options
 ```
+
+### Output filenames (title scrubbing)
+
+Output names are built from the scrubbed source title plus this app's
+own markers: `<clean-title>[_<w>x<h>]_archived.<ext>`. The scrub
+(`opentranscode/title_clean.py`) removes:
+
+- **Codec tags** — video (`x264`, `h.265`, `hevc`, `xvid`, `divx`,
+  `theora`, `av1`, …), audio (`ac3`, `dts`, `aac`, `flac`, …) and
+  container (`avi`, `webm`, `mkv`, …) tokens, matched on token
+  boundaries so names like `MP4Box` or `Aviator` pass through
+- **This app's earlier suffixes** — `_archived` and `_<w>x<h>`, so
+  re-encoding never stacks markers
+- **Separator residue** — doubled dots/dashes left by removals
+
+A stem that scrubs to nothing (`x264.mkv`) keeps its original name.
+The resolution suffix is added only when a target resolution is
+selected. Verbosity (`--verbose`) logs every title rewrite.
 
 ### Verbose logging
 
@@ -149,9 +164,7 @@ QUEUE COMPLETE. Success: 178, Failed: 0, Skipped: 2.
 For diagnostics (CMD lines, live tail of ffmpeg/av1an stderr, disk-space
 warnings, heartbeats):
 
-```bash
-opentranscode --verbose
-```
+Verbose detail is also available via the inlined CLI parser.
 
 ### Massive-file support
 
@@ -168,9 +181,7 @@ For 30GB+ BluRay rips:
 - **Disk-space warnings** — severe warnings (free space below the source
   size on the output or temp partition) are user-facing even in quiet mode
 
-```bash
-opentranscode --timeout 36000       # 10h per-file timeout
-```
+The per-file timeout is configurable (24h default).
 
 ### GPU capability profiles
 
@@ -209,7 +220,6 @@ For users with a working VapourSynth + source plugin (lsmash, ffms2,
 bestsource) setup who want scene-detection-based chunk-parallel encoding:
 
 - **UI**: Check the "av1an (chunk-parallel)" checkbox
-- **CLI**: `opentranscode --use-av1an`
 
 Known chunking failure modes (all handled with per-file retries + a
 diagnosis block, and safe to hit):
@@ -231,7 +241,7 @@ When av1an fails per-file, the code automatically falls back to ffmpeg
 for that file. When av1an fails systematically (VSScript API mismatch,
 missing encoder), the queue aborts with an actionable diagnostic.
 
-## CLI reference
+## CLI reference (library access — the script opens the GUI directly)
 
 ```
 opentranscode [--version] [--dry-run] [--verify-only PATH] [--force]
@@ -260,27 +270,13 @@ opentranscode [--version] [--dry-run] [--verify-only PATH] [--force]
 ## Architecture
 
 ```
-opentranscode/
-├── __init__.py          # Package metadata + lazy launch_gui wrapper
-├── __main__.py          # python -m opentranscode entry point
-├── cli.py               # argparse + dry-run + verify-only
-├── codec_profiles.py    # VideoCodecProfile (incl. NVENC gpu fields), Audio/Container/Resolution tables
-├── encoder_worker.py    # QThread-based per-file encode pipeline + engine (GPU/CPU) resolution
-├── env_probe.py         # Distro + binary + library + av1an + NVENC probe
-├── ffprobe_utils.py     # ffprobe_validate, ffprobe_duration, file-type ID
-├── temp_manager.py      # Per-worker temp directory isolation
-├── cpu_topology.py      # Physical core / logical thread detection
-├── distro_probe.py      # Distro family + package manager detection
-├── keepawake.py         # systemd-inhibit + optional mouse nudge
-├── source_builder.py    # From-git rebuild for VapourSynth/av1an ABI mismatches
-├── license_registry.py  # Third-party license attribution
-├── ui_window.py         # PySide6 main window + launch_gui
-├── ui_theme.py          # Retro-futuristic QSS theme
-└── widgets/             # Custom Qt widgets (radio_knob, etc.)
-
-open-transcode.py        # Launcher script (mirrors package, test target)
-pyproject.toml           # PEP 621 build config
-tests/                   # 200+ tests across 16 files
+open-transcode.py        # THE application — single self-contained file
+                         #   (title scrubbing, codec profiles, Theora q-map,
+                         #    encoder worker, env probe, UI, rebuild builder)
+pyproject.toml           # Project metadata + tool config (nothing to install)
+pytest.ini               # Test suite configuration
+tests/                   # 300+ tests; conftest.py loads the single file
+scripts/                 # Helper: matched-NVENC ffmpeg build script
 ```
 
 ### Encode pipeline
@@ -321,11 +317,18 @@ The codebase follows:
   `signal.SIGTERM` → `SIGKILL` escalation, `os.killpg` for child cleanup
 - **MISRA** (where applicable to Python) — single exit point per function
   where practical, no early returns from `try` blocks without cleanup
+- **Unix philosophy** — decision forks step down (guard, guard, main
+  path) and each module does one thing (`title_clean.py` scrubs titles,
+  `codec_profiles.py` holds the profile tables); preference for
+  table-driven dispatch over nested `if` ladders and comprehensions
+  over accumulation loops where side effects allow
+- **Comment voice** — comments state decisions, not history; wording
+  like "restored" or "brought back" does not appear in code or docs
 
 ## Testing
 
 ```bash
-python -m pytest tests/ -q          # 149 tests, ~10s
+python -m pytest tests/ -q          # 315 tests, ~50s
 python -m pytest tests/ -v          # verbose
 python -m pytest tests/ -k "skip_existing"  # subset
 ```
@@ -338,6 +341,8 @@ Test categories:
 - **Stop button** — SIGTERM/SIGKILL on process group
 - **Concurrent workers** — per-PID temp directory isolation
 - **Skip-existing** — codec matching, ffprobe failure, resolution mismatch
+- **Theora/OGV** — inverted quality-scale wrapper, container pairing rules
+- **Title scrubbing** — codec-token removal, residue cleanup, passthrough
 - **Massive files** — timeout flag, 1KB integrity threshold, disk-space checks
 - **Package structure** — public API surface, submodule imports, CLI parser
 
@@ -351,6 +356,8 @@ through from upstream.
 
 ## Project
 
+- **Author**: Jeremy Anderson — [dcos.net](https://dcos.net) — info@dcos.net
 - **Repository**: https://git.dcos.net/dcosnet/OpenTranscode
 - **Issues**: https://git.dcos.net/dcosnet/OpenTranscode/issues
-- **Changelog**: [CHANGELOG.md](CHANGELOG.md)
+- **Changelog**: [CHANGELOG.md](CHANGELOG.md) — the source code is the
+  source of truth for behavior; this README and CHANGELOG describe it

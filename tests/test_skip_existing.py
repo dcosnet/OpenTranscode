@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 from conftest import make_minimal_worker
+from conftest import load_program_module
 
 
 def _ffprobe_result(payload: dict) -> subprocess.CompletedProcess:
@@ -164,21 +165,21 @@ def test_skip_existing_checks_resolution_when_scaling_requested(opentranscode_mo
 
 def test_cli_skip_existing_default_true():
     """Without --force-reencode, skip_existing defaults to True."""
-    from opentranscode.cli import build_parser
+    build_parser = load_program_module().build_parser
     args = build_parser().parse_args([])
     assert args.skip_existing is True
 
 
 def test_cli_force_reencode_sets_false():
     """--force-reencode sets skip_existing to False."""
-    from opentranscode.cli import build_parser
+    build_parser = load_program_module().build_parser
     args = build_parser().parse_args(["--force-reencode"])
     assert args.skip_existing is False
 
 
 def test_cli_skip_existing_explicit():
     """--skip-existing explicitly sets skip_existing to True."""
-    from opentranscode.cli import build_parser
+    build_parser = load_program_module().build_parser
     args = build_parser().parse_args(["--skip-existing"])
     assert args.skip_existing is True
 
@@ -186,7 +187,7 @@ def test_cli_skip_existing_explicit():
 def test_launch_gui_signature_accepts_skip_existing():
     """launch_gui() accepts the skip_existing kwarg (v4.3.0)."""
     import inspect
-    from opentranscode import launch_gui
+    launch_gui = load_program_module().launch_gui
     sig = inspect.signature(launch_gui)
     assert "skip_existing" in sig.parameters
     # Default must be True (skip by default).

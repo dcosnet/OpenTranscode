@@ -20,6 +20,7 @@ from conftest import capture_signal
 OPENTRANSCODE_PATH = Path(__file__).resolve().parent.parent / "open-transcode.py"
 
 
+
 def _load_opentranscode_module():
     if not OPENTRANSCODE_PATH.exists():
         pytest.skip(f"open-transcode.py not found at {OPENTRANSCODE_PATH}")

@@ -22,20 +22,21 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from conftest import load_program_module
 
 
 # ── CLI flag ─────────────────────────────────────────────────────────────────
 
 def test_cli_inline_scale_default_off():
     """Without --inline-scale, the flag defaults to False."""
-    from opentranscode.cli import build_parser
+    build_parser = load_program_module().build_parser
     args = build_parser().parse_args([])
     assert args.inline_scale is False
 
 
 def test_cli_inline_scale_flag():
     """--inline-scale sets the flag to True."""
-    from opentranscode.cli import build_parser
+    build_parser = load_program_module().build_parser
     args = build_parser().parse_args(["--inline-scale"])
     assert args.inline_scale is True
 
@@ -43,7 +44,7 @@ def test_cli_inline_scale_flag():
 def test_launch_gui_signature_accepts_inline_scale():
     """launch_gui() accepts the inline_scale kwarg (v4.4.4)."""
     import inspect
-    from opentranscode import launch_gui
+    launch_gui = load_program_module().launch_gui
     sig = inspect.signature(launch_gui)
     assert "inline_scale" in sig.parameters
     # Default must be False — the intermediate path is the safe default.

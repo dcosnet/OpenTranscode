@@ -19,14 +19,18 @@ import pytest
 
 from conftest import capture_signal
 
-from opentranscode.codec_profiles import (
-    FFMPEG_LIB_KEY_MAP,
-    VIDEO_CODECS,
-    _av1_nvenc_args,
-    _hevc_nvenc_args,
-)
-from opentranscode.encoder_worker import EncoderWorker, resolve_gpu_encoder
-from opentranscode.env_probe import GpuInfo, _NVENC_ENCODER_NAMES, _probe_gpu
+from conftest import load_program_module
+
+_m = load_program_module()
+FFMPEG_LIB_KEY_MAP = _m.FFMPEG_LIB_KEY_MAP
+VIDEO_CODECS = _m.VIDEO_CODECS
+_av1_nvenc_args = _m._av1_nvenc_args
+_hevc_nvenc_args = _m._hevc_nvenc_args
+EncoderWorker = _m.EncoderWorker
+resolve_gpu_encoder = _m.resolve_gpu_encoder
+GpuInfo = _m.GpuInfo
+_NVENC_ENCODER_NAMES = _m._NVENC_ENCODER_NAMES
+_probe_gpu = _m._probe_gpu
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -88,7 +92,7 @@ class TestProbeGpu:
 
     def test_no_nvenc_in_build(self, monkeypatch):
         monkeypatch.setattr(
-            "opentranscode.env_probe.subprocess.run",
+            "open_transcode.subprocess.run",
             _fake_run_factory("V..... libsvtav1 SVT-AV1 encoder\n", smoke_ok=True),
         )
         info = _probe_gpu("/usr/bin/ffmpeg")
@@ -100,7 +104,7 @@ class TestProbeGpu:
         out = (" V....D hevc_nvenc NVIDIA NVENC hevc encoder\n"
                " V....D h264_nvenc NVIDIA NVENC H.264 encoder\n")
         monkeypatch.setattr(
-            "opentranscode.env_probe.subprocess.run",
+            "open_transcode.subprocess.run",
             _fake_run_factory(out, smoke_ok=False),
         )
         info = _probe_gpu("/usr/bin/ffmpeg")
@@ -112,11 +116,11 @@ class TestProbeGpu:
     def test_functional_nvenc(self, monkeypatch):
         out = " V....D hevc_nvenc NVIDIA NVENC hevc encoder\n"
         monkeypatch.setattr(
-            "opentranscode.env_probe.subprocess.run",
+            "open_transcode.subprocess.run",
             _fake_run_factory(out, smoke_ok=True),
         )
         monkeypatch.setattr(
-            "opentranscode.env_probe.shutil.which", lambda name: None
+            "open_transcode.shutil.which", lambda name: None
         )
         info = _probe_gpu("/usr/bin/ffmpeg")
         assert info.has_gpu is True
@@ -133,8 +137,8 @@ class TestProbeGpu:
             res.stderr = ""
             return res
 
-        monkeypatch.setattr("opentranscode.env_probe.subprocess.run", fake_run)
-        monkeypatch.setattr("opentranscode.env_probe.shutil.which", lambda n: None)
+        monkeypatch.setattr("open_transcode.subprocess.run", fake_run)
+        monkeypatch.setattr("open_transcode.shutil.which", lambda n: None)
         _probe_gpu("/usr/bin/ffmpeg")
         # Stage 1 (-encoders) + Stage 2 (lavfi source + -c:v hevc_nvenc).
         smoke = [c for c in seen_cmds if "lavfi" in c]
@@ -209,7 +213,7 @@ class TestResolveGpuEncoder:
 
     # ── v4.8.0: profile-driven resolution ──
     def test_profile_selects_vaapi_encoder(self):
-        from opentranscode.gpu_profiles import gpu_profile_by_key
+        gpu_profile_by_key = load_program_module().gpu_profile_by_key
         env = _FakeEnv({"hevc_vaapi": True, "h264_vaapi": True})
         env.av1an_flags = {"gpu_profile": "amd-rdna3"}
         codec = _codec_by_label("x265")
@@ -237,7 +241,7 @@ class TestResolveGpuEncoder:
         assert resolve_gpu_encoder("auto", codec, env) == (None, None)
 
     def test_matched_profile_used_when_no_selection(self):
-        from opentranscode.gpu_profiles import gpu_profile_by_key
+        gpu_profile_by_key = load_program_module().gpu_profile_by_key
         env = _FakeEnv({"hevc_qsv": True})
         env.av1an_flags = {}
         env.gpu.profile_key = "intel-arc"
@@ -293,14 +297,14 @@ class TestCodecProfileGpuFields:
 
 class TestCliEngineFlag:
     def test_engine_choices(self):
-        from opentranscode.cli import build_parser
+        build_parser = load_program_module().build_parser
         p = build_parser()
         assert p.parse_args(["--engine", "gpu"]).engine == "gpu"
         assert p.parse_args(["--engine", "cpu"]).engine == "cpu"
         assert p.parse_args([]).engine == "auto"
 
     def test_engine_rejects_unknown(self):
-        from opentranscode.cli import build_parser
+        build_parser = load_program_module().build_parser
         p = build_parser()
         with pytest.raises(SystemExit):
             p.parse_args(["--engine", "tape"])
@@ -312,9 +316,9 @@ class TestCliEngineFlag:
 
 class TestEncoderWorkerEngine:
     def _make_worker(self, mock_env, engine=None, use_ffmpeg_fallback=True):
-        from opentranscode.codec_profiles import (
-            AUDIO_PROFILES, CONTAINER_PROFILES, RESOLUTION_PRESETS,
-        )
+        m = load_program_module()
+        AUDIO_PROFILES, CONTAINER_PROFILES, RESOLUTION_PRESETS = (
+            m.AUDIO_PROFILES, m.CONTAINER_PROFILES, m.RESOLUTION_PRESETS)
         return EncoderWorker(
             in_dir=Path("/tmp"),
             out_dir=Path("/tmp"),

@@ -16,20 +16,21 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 from conftest import make_minimal_worker
+from conftest import load_program_module
 
 
 # ── --timeout CLI flag ──────────────────────────────────────────────────────
 
 def test_cli_timeout_default_24h():
     """Without --timeout, default is 86400s = 24h (up from v4.0.0's 7200s = 2h)."""
-    from opentranscode.cli import build_parser
+    build_parser = load_program_module().build_parser
     args = build_parser().parse_args([])
     assert args.timeout == 86400
 
 
 def test_cli_timeout_override():
     """--timeout 3600 sets the per-file timeout to 1 hour."""
-    from opentranscode.cli import build_parser
+    build_parser = load_program_module().build_parser
     args = build_parser().parse_args(["--timeout", "3600"])
     assert args.timeout == 3600
 
@@ -37,7 +38,7 @@ def test_cli_timeout_override():
 def test_launch_gui_signature_accepts_timeout():
     """launch_gui() accepts the timeout kwarg (v4.4.0)."""
     import inspect
-    from opentranscode import launch_gui
+    launch_gui = load_program_module().launch_gui
     sig = inspect.signature(launch_gui)
     assert "timeout" in sig.parameters
     # Default must be 86400 (24h).

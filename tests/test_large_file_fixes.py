@@ -21,13 +21,14 @@ import pytest
 
 from conftest import capture_signal
 
-from opentranscode.codec_profiles import (
-    AUDIO_PROFILES,
-    CONTAINER_PROFILES,
-    RESOLUTION_PRESETS,
-    VIDEO_CODECS,
-)
-from opentranscode.encoder_worker import EncoderWorker
+from conftest import load_program_module
+
+_m = load_program_module()
+AUDIO_PROFILES = _m.AUDIO_PROFILES
+CONTAINER_PROFILES = _m.CONTAINER_PROFILES
+RESOLUTION_PRESETS = _m.RESOLUTION_PRESETS
+VIDEO_CODECS = _m.VIDEO_CODECS
+EncoderWorker = _m.EncoderWorker
 
 
 def _worker(mock_env, use_ffmpeg_fallback, codec=None):
@@ -182,7 +183,7 @@ class TestDiskSpaceWarnings:
     def test_severe_output_warning_in_quiet_mode(self, mock_env, tmp_path, monkeypatch):
         w, logs, src = self._setup(mock_env, tmp_path, verbose=False)
         monkeypatch.setattr(
-            "opentranscode.encoder_worker.shutil.disk_usage",
+            "open_transcode.shutil.disk_usage",
             lambda _p: MagicMock(free=512 * 1024 ** 2),  # 0.5 GB free < 2 GB
         )
         w._check_disk_space(src, tmp_path / "out.mkv", needs_scale=False)
@@ -191,7 +192,7 @@ class TestDiskSpaceWarnings:
     def test_no_warning_when_plenty_free_quiet(self, mock_env, tmp_path, monkeypatch):
         w, logs, src = self._setup(mock_env, tmp_path, verbose=False)
         monkeypatch.setattr(
-            "opentranscode.encoder_worker.shutil.disk_usage",
+            "open_transcode.shutil.disk_usage",
             lambda _p: MagicMock(free=100 * 1024 ** 3),
         )
         w._check_disk_space(src, tmp_path / "out.mkv", needs_scale=False)
@@ -210,7 +211,7 @@ class TestDiskSpaceWarnings:
             free = 100 * 1024 ** 3 if calls["n"] == 1 else 512 * 1024 ** 2
             return MagicMock(free=free)
 
-        monkeypatch.setattr("opentranscode.encoder_worker.shutil.disk_usage",
+        monkeypatch.setattr("open_transcode.shutil.disk_usage",
                             fake_disk_usage)
         w._check_disk_space(src, tmp_path / "out.mkv", needs_scale=True)
         assert any("low disk space on temp" in l for l in logs), logs
@@ -236,7 +237,7 @@ class TestLoudnormAudioOnly:
             return res
 
         # _analyze_audio_loudness uses subprocess.run directly
-        import opentranscode.encoder_worker as ew
+        ew = load_program_module()
         monkeypatch = pytest.MonkeyPatch()
         try:
             monkeypatch.setattr(ew.subprocess, "run", fake_run)

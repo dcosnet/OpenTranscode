@@ -2,6 +2,185 @@
 
 All notable changes to OpenTranscode. Versions follow semantic versioning.
 
+## [4.11.0] — 2026-09-27
+
+### Changed — the application is one file
+- **``open-transcode.py`` is the program — the ``opentranscode/``
+  package directory is removed.** One copy, no synchronization
+  obligation, no drift possible. The file is fully self-contained
+  (every module's logic inlined in dependency order, external imports
+  hoisted) and carries the project metadata (version, author,
+  contact, license) itself. It keeps the original direct-GUI entry:
+  ``python open-transcode.py`` opens the window and ignores CLI
+  arguments, exactly as the launcher always did. The inlined
+  ``build_parser`` / ``main`` / ``launch_gui`` remain for library
+  access (and the test suite exercises them).
+- **Test suite loads the single module**: conftest exposes
+  ``load_program_module()`` (registered once per session in
+  ``sys.modules`` — one module instance shared by fixtures and direct
+  callers). All tests that previously imported ``opentranscode.*``
+  now resolve symbols from the single module; string-form
+  monkeypatch targets follow it. ``test_package_structure`` pins the
+  arrangement: the package directory must NOT reappear, and a stray
+  ``import opentranscode`` inside the program file fails the build.
+- **pyproject.toml is metadata + tool config only** — no build
+  system, no console script, nothing to pip-install. pytest
+  configuration stays in pytest.ini.
+- The launch-crash fix (CLI overrides via the pending store flushed
+  after the async env probe) is part of the single file; README and
+  architecture docs describe the one-file layout.
+
+## [4.10.0] — 2026-09-26
+
+### Fixed — GUI launch crash (AttributeError on every launch via main())
+- ``launch_gui()`` wrote CLI overrides onto ``window.env.av1an_flags``
+  immediately — but the environment probe runs ~500ms after the event
+  loop starts (async by design, so the GPU live-encode test never
+  freezes the UI), so ``env`` was still ``None`` and every GUI launch
+  through ``main()`` died with ``AttributeError: 'NoneType' object
+  has no attribute 'av1an_flags'``. Both entry paths were affected
+  (``python -m opentranscode``; the standalone launcher once it routed
+  through ``main()`` for CLI-flag support). The original 4.8.1
+  standalone never hit it only because its entry point bypassed
+  ``launch_gui`` entirely.
+- Fix: overrides now land in the window's pending store
+  (``_set_cli_flag`` / ``_clear_cli_flag``) and ``_probe_and_init``
+  flushes them into the live ``av1an_flags`` the moment the probe
+  finishes — including a delete sentinel so ``--chunk-method auto``
+  still clears probe-set overrides. Falsy values (``False``, ``0``,
+  ``""``) survive the flush. The auto-engine status line no longer
+  claims a GPU verdict before the probe has run. Verified by driving
+  the real ``launch_gui`` offscreen on both entry paths and asserting
+  the flags landed; hermetic semantics pinned in
+  ``tests/test_launch_env_pending.py`` and covered by launcher parity.
+
+### Added — title-artifact scrubbing for output filenames
+- **New `title_clean.py` module.** Output names drop the source
+  release's stale claims before the app's own markers are appended:
+  `Movie.x264.1080p.WEBRip.x265-GRP.mkv` archives as
+  `Movie.1080p.WEBRip.GRP_archived.mkv`. A title that still says
+  x264/h.265/webm on an AV1/Opus/MKV (or Theora/OGV) output
+  misdescribes the archive.
+- Scrub classes: codec tags (video, audio, container — matched on
+  token boundaries so `MP4Box`/`Aviator` pass through), this app's
+  own earlier suffixes (`_archived`, `_<w>x<h>` — re-encodes never
+  stack markers), and separator residue (runs collapse to their
+  first separator, emptied brackets drop, edges trim). A stem that
+  scrubs to nothing keeps its original name. Title rewrites log under
+  `--verbose`.
+
+### QA pass — production readiness (multi-discipline review)
+- **Standalone launcher synchronized + parity-guarded.**
+  ``open-transcode.py`` remains the self-contained single-file
+  distribution (runs with only Python + PySide6 — verified by
+  executing it in an isolated directory with the package absent). It
+  is rebuilt from the current package sources, so it now carries every
+  4.8.2–4.10.0 change the old copy had drifted past (CRF defaults,
+  Theora/OGV, title scrubbing, the filter row, the QA refactors below).
+  New ``tests/test_launcher_parity.py`` compares the two artifacts —
+  profile tables, encoder-arg builders, the Theora quality map, title
+  scrubbing, and the UI compat rules — and fails the build if either
+  copy changes without the other.
+- **Behavioral drift between the two copies resolved** (the old
+  launcher and package had diverged; the package now carries the
+  user-facing behavior and the launcher mirrors it):
+  - Force-mode validation overrides now log a user-facing WARN per
+    file (were verbose-only — a silent skip of the validation gate).
+  - The PRE-FLIGHT VALIDATION table prints whenever any file is
+    invalid (was verbose-only; clean runs stay quiet).
+  - av1an failure DIAGNOSIS blocks are user-facing again (they explain
+    a failed encode attempt), and the av1an→ffmpeg fallback retry
+    logs one user-facing line — quiet mode previously reported only
+    the eventual OK, hiding per-file av1an failures entirely.
+  - The y4m-guard assertion in the retry tests matches the
+    `combined_out` (stderr+stdout) check both copies now use.
+- **Deduplicated the post-probe status bar** (SEI CERT MSC04-C): the
+  probe path and the post-rebuild path now compose their line through
+  one `_status_summary()` helper (previously two hand-maintained
+  copies), with the fallback-encoder scan as a comprehension.
+- **Unified availability gating** (`_disable_unavailable_codecs`):
+  audio and ffmpeg-only video entries now come from one row table
+  assembled from the profile tables, applied by a single pass — no
+  per-combo branching (profiles remain the single source of truth).
+- **`_parse_extensions`** drops its accumulation loop for a
+  comprehension; empty parts (trailing/doubled commas) now filter out
+  before dot-prefixing and can never contribute a bare `.`.
+- **Comment voice**: restore-flavored wording ("restores", "brought
+  back") is gone from code and docs; comments state decisions, not
+  history. Runtime degradation wording ("falls back to") is retained
+  deliberately — it describes the graceful step-down paths.
+- **Metadata**: author contact standardized to Jeremy Anderson /
+  dcos.net / info@dcos.net across `__init__`, pyproject, the UI footer
+  and the README; pyproject version un-stuck from 4.8.1 to match the
+  release.
+- **Docs**: README re-derives from the source — codec/container lists,
+  version example, libtheora requirement, title-scrub section,
+  architecture tree, test counts, coding-standards additions
+  (Unix-philosophy step-down, comment voice), project contact. The
+  source code is the source of truth; docs describe it.
+
+## [4.9.0] — 2026-09-26
+
+### Added — OGV output target (Theora) with the inverted quality-scale wrapper
+- **New "Theora (OGV)" video codec + "OGV (Ogg)" container.** The legacy
+  open-source pairing (Ogg Theora + Vorbis/Opus/FLAC) is now a first-class
+  output target for compatibility with old players/portals.
+- **Quality-knob wrapper (`theora_quality_from_crf`)** — libtheora grades
+  quality with `-q:v 0..31` where HIGHER is better, the exact opposite of
+  the CRF knob every other codec family uses. Theora keeps the shared
+  knob and its 18-52 scale; the encoder args translate through a linear
+  inversion (knob 18 → q 31 best, 52 → q 0, default 26 → q 24). The
+  mapped value is echoed in the log when the knob moves so the number
+  libtheora actually receives is never a mystery. Scale and saturation
+  verified empirically against the project ffmpeg build.
+- **PRESET combo maps onto libtheora's real `-speed_level 0..2`**
+  (Best/Medium/Fast; out-of-range values clamp instead of erroring).
+- **ffmpeg-only by construction**: av1an has no Theora encoder, so the
+  chunk-parallel path is force-disabled for the codec (log explains
+  why), and the `params_fn` guard raises a clear RuntimeError if a
+  regression ever reaches it. No GPU family — every engine selection
+  resolves to CPU for Theora.
+- **Availability gating**: libtheora is probed with the other encoder
+  libraries; a missing library logs a probe warning and greys out the
+  codec entry in the UI (it has no av1an fallback, so it would only
+  fail at encode time).
+- **Container-compatibility rules** (all verified with live ffmpeg 7.x
+  mux attempts): Theora + MP4/WebM → INCOMPATIBLE (the muxers reject
+  it); Theora + MKV → WARNING (valid but OGV is canonical — a real
+  encode was confirmed to work); any other video codec + OGV →
+  INCOMPATIBLE (the Ogg muxer only takes Theora video). Opus, Vorbis
+  and FLAC all mux cleanly into OGG; IAMF stays INCOMPATIBLE via the
+  existing non-MP4 rule.
+- Skip-existing detection works for the target (`ffprobe` reports
+  codec_name `theora`).
+
+## [4.8.2] — 2026-09-26
+
+### Changed — FILTER gets its own line in the UI
+- **The extension filter row was split off the options row.** The
+  FILTER field holds a long comma-separated extension list; sharing a
+  single row with four checkboxes and the GPU/ENGINE combos squeezed it
+  into a sliver. It now sits on its own line (with the delete-source
+  toggle), and Force / av1an / inline-scale / GPU / ENGINE moved down
+  to a second options row.
+
+### Changed — archival-quality default CRF values
+- **AV1 (SVT-AV1) 32 → 26, VP9 32 → 28, x265 28 → 24.** The old
+  defaults produced xvid-tier output (blocky shadows, smeared grain)
+  on every engine path, since CPU (`-crf`), NVENC (`-cq`), QSV
+  (`-global_quality`) and VAAPI all take their quality number from the
+  same CRF knob. The knob's start position follows the AV1 profile
+  default (26). Expect roughly +50-60% bitrate versus 4.8.1 defaults;
+  turn the knob up if you want the smaller files back.
+
+### Added — legacy source extensions in the default filter
+- **.vob (DVD rips), .xvid (AVI/ASP rips) and .ogv (Ogg/Theora
+  archives) are now in `DEFAULT_INPUT_EXTENSIONS`** — legacy formats
+  this tool exists to re-encode were silently skipped before. There is
+  still no .ogv OUTPUT target: the Ogg muxer only takes Theora video,
+  and there is no Theora encoder profile (VP9/AV1/HEVC cannot be
+  muxed into Ogg), so old .ogv files re-encode to MKV/WebM instead.
+
 ## [4.8.1] — 2026-09-25
 
 ### Changed — GPU dropdown / ENGINE interaction

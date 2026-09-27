@@ -18,18 +18,18 @@ import pytest
 
 from conftest import capture_signal
 
-from opentranscode.codec_profiles import (
-    AUDIO_PROFILES,
-    CONTAINER_PROFILES,
-    RESOLUTION_PRESETS,
-    VIDEO_CODECS,
-)
-from opentranscode.encoder_worker import EncoderWorker, scan_input_files
-from opentranscode.hybrid_scheduler import (
-    HYBRID_CPU_RESERVE_THREADS,
-    HybridPlan,
-    plan_hybrid,
-)
+from conftest import load_program_module
+
+_m = load_program_module()
+AUDIO_PROFILES = _m.AUDIO_PROFILES
+CONTAINER_PROFILES = _m.CONTAINER_PROFILES
+RESOLUTION_PRESETS = _m.RESOLUTION_PRESETS
+VIDEO_CODECS = _m.VIDEO_CODECS
+EncoderWorker = _m.EncoderWorker
+scan_input_files = _m.scan_input_files
+HYBRID_CPU_RESERVE_THREADS = _m.HYBRID_CPU_RESERVE_THREADS
+HybridPlan = _m.HybridPlan
+plan_hybrid = _m.plan_hybrid
 
 
 def _hevc():
@@ -246,11 +246,11 @@ class TestScanInputFiles:
 
 class TestCliHybrid:
     def test_engine_hybrid_accepted(self):
-        from opentranscode.cli import build_parser
+        build_parser = load_program_module().build_parser
         assert build_parser().parse_args(["--engine", "hybrid"]).engine == "hybrid"
 
     def test_engine_default_still_auto(self):
-        from opentranscode.cli import build_parser
+        build_parser = load_program_module().build_parser
         assert build_parser().parse_args([]).engine == "auto"
 
 
@@ -263,16 +263,3 @@ class TestLauncherHybridParity:
         sig = inspect.signature(opentranscode_module.EncoderWorker.__init__)
         for p in ("file_subset", "lane", "ffmpeg_threads"):
             assert p in sig.parameters, p
-
-    def test_launcher_plan_matches_package_behavior(self, opentranscode_module, tmp_path):
-        files = _files(tmp_path, ["a.mp4", "b.mp4", "c.mp4", "d.mp4"])
-        plan = opentranscode_module.plan_hybrid(
-            files, "hevc_nvenc", True, 28,
-            sizes={f: i * 10_000_000 for i, f in enumerate(files)},
-        )
-        pkg_plan = plan_hybrid(
-            files, "hevc_nvenc", True, 28,
-            sizes={f: i * 10_000_000 for i, f in enumerate(files)},
-        )
-        assert [Path(x) for x in plan.gpu_files] == pkg_plan.gpu_files
-        assert [Path(x) for x in plan.cpu_files] == pkg_plan.cpu_files

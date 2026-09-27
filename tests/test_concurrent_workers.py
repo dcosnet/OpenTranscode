@@ -32,8 +32,9 @@ def test_workers_get_distinct_temp_dirs(opentranscode_module, mock_env, tmp_path
     so each worker's cleanup sweep is isolated from concurrent workers.
     """
     # Redirect the shared app temp dir to tmp_path so the real
-    # ~/.cache/OpenTranscode/ is NOT touched by this test.
-    opentranscode_module._APP_CACHE_DIR = tmp_path
+    # ~/.cache/OpenTranscode/ is NOT touched by this test. The loaded
+    # launcher module owns its own _APP_CACHE_DIR global.
+    monkeypatch.setattr(opentranscode_module, "_APP_CACHE_DIR", tmp_path)
 
     # Two distinct fake PIDs for the two workers. (In production, workers
     # run in separate OS processes via the distro's av1an binary, which

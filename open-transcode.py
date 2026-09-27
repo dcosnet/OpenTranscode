@@ -1,390 +1,160 @@
 #!/usr/bin/env python3
-"""
-OpenTranscode — open-source batch video transcoder (av1an + ffmpeg)
-====================================================================
-A PySide6 GUI application that orchestrates av1an + ffmpeg for batch video
-transcoding. Distro-aware, config-driven (codec / audio / container /
-resolution profiles), with a QThread-based encoder worker, a from-git
-source builder for resolving VapourSynth / av1an ABI mismatches, and a
-retro-futuristic media-console UI.
+"""OpenTranscode — open-source batch video transcoder (single file).
 
-This launcher script is preserved alongside the ``opentranscode/`` package
-for backwards compatibility and as the test target for the mocked test
-suite. It mirrors the package's behavior via inline copies of the same
-modules. New code should ``import opentranscode`` (the package) instead.
+The whole application lives in this one module: title scrubbing, codec
+and container profiles (AV1 / VP9 / x265 / Theora with its inverted
+quality-scale wrapper), the QThread encoder worker (CPU / NVENC /
+hybrid), the distro-aware environment probe, the from-git rebuild
+builder, and the PySide6 media-console UI. Sections are laid out in
+dependency order with external imports hoisted to the header.
 
-v4.0.0 — Production Release
----------------------------
-Resolved the "works up until near the end, never saves chunks into a full
-file" bug that affected phone-recorded MP4s with sparse keyframes.
+Runs with nothing but Python + PySide6 on the box — no installation,
+no package directory. The inlined build_parser / main / launch_gui
+provide library/CLI access; executed directly, the script opens the
+GUI and ignores arguments.
 
-Root cause: when no VapourSynth source plugins are installed (the common
-case), av1an auto-selects the Hybrid chunk method, which does
-``ffmpeg -c copy -f segment`` to split the source at scene boundaries,
-then re-decodes each segment to y4m. Phone-recorded MP4s only have
-I-frames every 5-10s, so scene boundaries rarely align with keyframes →
-segments start mid-GOP → the decoder errors with "error while decoding
-MB 35 25" → the y4m pipe breaks → the encoder fails with "Failed to
-read y4m frame delimiter. Read broken. EOF: 1" → every chunk fails →
-no concat → no output file.
-
-The fix has three parts:
-
-  1. ``_encode_one`` now accepts a ``chunk_method`` parameter. When av1an
-     fails with the y4m break pattern, it recursively retries with
-     ``--chunk-method select`` (VapourSynth's select() filter, which
-     extracts frames one-by-one and avoids the keyframe-alignment issue).
-     This is faster than the ffmpeg fallback (chunk-parallel still works)
-     and produces identical-quality output.
-
-  2. The working chunk_method is cached in
-     ``env.av1an_flags["chunk_method_override"]`` so subsequent files skip
-     the wasted first attempt.
-
-  3. ``env_probe`` now calls ``_probe_vs_source_plugins()`` to detect
-     installed VapourSynth source plugins (lsmash, ffms2, bestsource,
-     dgdecnv, vszip). When NONE are found, it pre-sets
-     ``chunk_method_override = "select"`` to avoid the wasted first
-     attempt entirely.
-
-Also fixed: the "SUMMARY block + non-zero exit" diagnostic previously
-misdiagnosed y4m break failures as "concat failure" (because SVT-AV1
-prints a SUMMARY block per-chunk before the pipe breaks). The check is
-now guarded by ``"Failed to read y4m frame delimiter" not in stderr_full``
-so it only fires for true concat failures.
-
-New CLI flag: ``--chunk-method {auto,select,hybrid,segment,ffms2,lsmash,
-bestsource,dgdecnv}`` lets the user force a specific chunk method.
-
-New e2e test: ``test_y4m_break_recovery_produces_valid_output`` in
-test_e2e_real_encode.py — generates a real video, simulates the y4m
-break, and verifies the retry-with-select produces a valid AV1/MKV file.
-
-Previous releases
------------------
-v3.x was the production-readiness pass: split the 515-line ``run()`` into
-5 single-responsibility methods, narrowed 24 bare ``except Exception``
-clauses, added the STOP-button interrupt (SIGTERM/SIGKILL on the process
-group), per-worker temp subdirs (race-condition fix), the per-file
-av1an→ffmpeg fallback, and the av1an VSScript smoke test. v2.x added
-ffprobe pre-validation and the pattern-table failure diagnostics.
-
-Key features
-------------
-  - Config-driven codec/audio/container profiles (no nested if/else chains)
-  - Distro-aware: Arch, Fedora, RHEL/CentOS/Rocky/Alma, openSUSE, NixOS, Debian/Ubuntu
-  - Per-distro binary search paths, package manager, install hints, encoder name quirks
-  - FFmpeg encoder library availability probe (greys out unavailable codecs in UI)
-  - ffprobe pre-validation before encoding
-  - QThread worker (thread-safe UI, proper signal/slot)
-  - Runtime av1an flag + version probing
-  - Dynamic worker count (os.cpu_count - 2)
-  - pathlib throughout
-  - Per-file progress tracking
-  - Container format selection (MKV / WebM / MP4)
-  - AV1/VP9/x265 preset selection
-  - Configurable input extensions
-  - Batch delete with summary prompt (not per-file)
+Author: Jeremy Anderson — https://dcos.net — info@dcos.net
+License: AGPL-3.0
 """
 
+__version__ = "4.11.0"
+__author__ = "Jeremy Anderson"
+__website__ = "https://dcos.net"
+__email__ = "info@dcos.net"
+__license__ = "AGPL-3.0"
+
+import argparse
+from collections.abc import Callable
+import ctypes
+from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import io
 import json
 import math
 import os
+from pathlib import Path
 import platform
 import re
 import shutil
 import signal
-import subprocess
 import site
+import subprocess
 import sys
 import tempfile
 import threading
 import time
-import ctypes
-from collections.abc import Callable
-from dataclasses import dataclass, field, field
-from pathlib import Path
 
+from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import Qt, QTimer, Slot
+from PySide6.QtCore import Qt, Signal, QPointF, QRectF
+from PySide6.QtGui import (
+    QFont, QColor, QPainter, QPen, QBrush,
+    QRadialGradient, QFontMetrics,
+)
+from PySide6.QtGui import QFont, QPalette, QColor
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QComboBox, QCheckBox,
     QTextEdit, QFileDialog, QGroupBox, QStatusBar, QMessageBox,
     QStyleFactory,
 )
-from PySide6.QtCore import Qt, QThread, Signal, Slot, QPointF, QRectF, QTimer
-from PySide6.QtGui import (
-    QFont, QPalette, QColor, QPainter, QPen, QBrush,
-    QRadialGradient, QFontMetrics,
+from PySide6.QtWidgets import QWidget
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# ═══ title_clean ═══
+# ════════════════════════════════════════════════════════════════════════════
+"""Title-artifact scrubbing for output filenames.
+
+A release title describes the SOURCE encode (`Movie.x264.1080p.WEBRip.
+x265-GRP.mkv`). After this tool re-encodes it, every codec and container
+token in that title is wrong: the file is now whatever VIDEO/AUDIO/
+CONTAINER say (typically AV1/Opus/MKV — Theora/OGV and the other
+profiles equally). Carrying the stale tags forward misdescribes every
+output in the archive.
+
+``clean_title`` strips three artifact classes from a source stem:
+
+  1. Codec/container tokens — video (x264 … theora), audio (aac …
+     vorbis) and container (avi, webm, …), matched case-insensitively
+     on token boundaries only, so `MP4Box`, `Aviator` or `H264file`
+     survive untouched.
+  2. This app's own output suffixes — ``_archived`` and ``_<w>x<h>``
+     resolution markers, so re-encodes never stack suffixes.
+  3. Separator residue — runs left behind where a token was removed
+     collapse to their first separator, emptied bracket pairs go away,
+     and leading/trailing separators are trimmed.
+
+Pure function, no I/O, no internal dependencies — the scrub runs as one
+compiled regex per artifact class (the token alternation is built from
+the table, longest-first, so `svt-av1` matches before its `av1`
+substring). Falls back to the unmodified stem when scrubbing would
+empty it, so a file literally named `x264.mkv` still gets a valid
+output name.
+"""
+
+
+
+# Token table — single source of truth for what a title may not claim.
+TITLE_ARTIFACT_TOKENS: frozenset[str] = frozenset({
+    # Video codecs (legacy and current — the title must never claim one)
+    "x264", "h264", "h.264", "avc",
+    "x265", "h265", "h.265", "hevc",
+    "xvid", "divx", "theora", "dirac",
+    "vp8", "vp9", "mpeg2", "mpeg4",
+    "av1", "svt-av1", "svtav1",
+    "vc1", "vc-1",
+    # Audio codecs (output audio is the AUDIO profile's choice)
+    "aac", "he-aac", "ac3", "eac3", "dts", "dtshd", "truehd",
+    "atmos", "mp3", "flac", "opus", "vorbis",
+    # Containers (output container is the CONTAINER profile's choice)
+    "avi", "webm", "wmv", "mp4", "m4v", "mkv", "mov", "mpg", "mpeg",
+    "ts", "vob", "ogv", "ogg", "flv", "m2ts",
+})
+
+_SEPARATOR_RUN = r"[._\- \[\]]+"
+
+# A token matches only as a standalone word: the character before it
+# must not be alphanumeric (releases bracket or dot their tags), and the
+# character after it must not be either. Alternation is longest-first,
+# so overlapping tokens (`svt-av1` ⊃ `av1`, `he-aac` ⊃ `aac`) resolve
+# to the full tag.
+_TOKEN_RE: re.Pattern[str] = re.compile(
+    r"(?i)(?<![a-z0-9])("
+    + "|".join(sorted(map(re.escape, TITLE_ARTIFACT_TOKENS), key=len, reverse=True))
+    + r")(?![a-z0-9])"
 )
 
+# This app's own suffix artifacts at end-of-stem: `_<w>x<h>_archived`,
+# `_archived`, or a bare `_<w>x<h>` marker.
+_SUFFIX_RE: re.Pattern[str] = re.compile(r"_\d+x\d+_archived$|_archived$|_\d+x\d+$")
 
-# ──────────────────────────────────────────────
-#  RADIO KNOB WIDGET (oldschool rotary control)
-# ──────────────────────────────────────────────
+# Residue after token removal.
+_COLLAPSE_RE: re.Pattern[str] = re.compile(r"([._\- \[\]])" + _SEPARATOR_RUN)
+_EMPTY_BRACKETS_RE: re.Pattern[str] = re.compile(r"\[\s*\]")
+_EDGE_RE: re.Pattern[str] = re.compile(r"^[._\- \[\]]+|[._\- \[\]]+$")
 
-class RadioKnob(QWidget):
-    """
-    A retro radio-style rotary knob widget.
-    Supports arc range, tick marks, and a glowing indicator dot.
 
-    Rotation: 7 o'clock (min) to 5 o'clock (max) = 300 degrees.
-    """
-    valueChanged = Signal(float)
+def clean_title(stem: str) -> str:
+    """Return *stem* with codec/container/app-artifact tokens removed."""
+    scrubbed = _SUFFIX_RE.sub("", stem)
+    scrubbed = _TOKEN_RE.sub("", scrubbed)
+    scrubbed = _EMPTY_BRACKETS_RE.sub("", scrubbed)
+    scrubbed = _COLLAPSE_RE.sub(r"\1", scrubbed)
+    scrubbed = _EDGE_RE.sub("", scrubbed).strip()
+    return scrubbed or stem
 
-    def __init__(
-        self,
-        parent=None,
-        min_val: float = 0.0,
-        max_val: float = 100.0,
-        default_val: float = 50.0,
-        label: str = "",
-        unit: str = "",
-        color: tuple = (42, 130, 218),
-        num_ticks: int = 17,
-        tick_labels: list[str] | None = None,
-        snap_ticks: bool = False,
-        compact: bool = False,
-    ):
-        super().__init__(parent)
-        self.min_val = min_val
-        self.max_val = max_val
-        self._value = default_val
-        self.label = label
-        self.unit = unit
-        self.color = QColor(*color)
-        self.num_ticks = num_ticks
-        self.tick_labels = tick_labels
-        self.snap_ticks = snap_ticks
-        self._dragging = False
-        self.compact = compact
+# ════════════════════════════════════════════════════════════════════════════
+# ═══ codec_profiles ═══
+# ════════════════════════════════════════════════════════════════════════════
+"""Codec / audio / container profile tables and helpers.
 
-        # Arc geometry: 300-degree sweep, centered at 12 o'clock
-        self._arc_start = 210.0   # degrees (7 o'clock)
-        self._arc_span = -300.0   # negative = clockwise
-
-        # Scaling factor for compact mode (~70% of full size)
-        s = 0.70 if compact else 1.0
-        self._s = s
-        self.setFixedSize(int(180 * s), int(210 * s))
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-
-    # --- Public API ---
-
-    def value(self) -> float:
-        return self._value
-
-    def setValue(self, v: float):
-        v = max(self.min_val, min(self.max_val, v))
-        if self.snap_ticks:
-            v = self._snap(v)
-        if v != self._value:
-            self._value = v
-            self.update()
-            self.valueChanged.emit(v)
-
-    def intValue(self) -> int:
-        return int(round(self._value))
-
-    def _snap(self, v: float) -> float:
-        """Snap to nearest tick."""
-        step = (self.max_val - self.min_val) / max(1, self.num_ticks - 1)
-        return round((v - self.min_val) / step) * step + self.min_val
-
-    def _val_to_angle(self, v: float) -> float:
-        """Map value to angle in degrees (matching the conical gradient)."""
-        ratio = (v - self.min_val) / (self.max_val - self.min_val) if self.max_val != self.min_val else 0
-        return self._arc_start + ratio * self._arc_span  # goes from 210 -> -90
-
-    def _angle_to_val(self, angle_deg: float) -> float:
-        """Map angle back to value."""
-        # Normalize angle relative to arc start
-        ratio = (angle_deg - self._arc_start) / self._arc_span
-        ratio = max(0.0, min(1.0, ratio))
-        v = self.min_val + ratio * (self.max_val - self.min_val)
-        if self.snap_ticks:
-            v = self._snap(v)
-        return v
-
-    # --- Painting ---
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        w, h = self.width(), self.height()
-        s = self._s  # scale factor (0.7 for compact, 1.0 for full)
-
-        cx = w / 2
-        cy = h / 2 - 4 * s
-        outer_r = 70 * s
-        knob_r = 40 * s
-        arc_w = max(1, int(8 * s))
-        tick_w = max(1, 1.5 * s)
-        bezel_pad = 6 * s
-
-        # --- Outer bezel ring ---
-        bezel_grad = QRadialGradient(cx, cy, outer_r + bezel_pad)
-        bezel_grad.setColorAt(0.85, QColor(48, 48, 52))
-        bezel_grad.setColorAt(1.0, QColor(26, 26, 30))
-        p.setBrush(QBrush(bezel_grad))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.drawEllipse(QPointF(cx, cy), outer_r + bezel_pad, outer_r + bezel_pad)
-
-        # --- Inactive arc (dark track) ---
-        p.setPen(QPen(QColor(50, 50, 56), arc_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        p.drawArc(QRectF(cx - outer_r, cy - outer_r, outer_r * 2, outer_r * 2),
-                  int(self._arc_start * 16), int(self._arc_span * 16))
-
-        # --- Active arc (colored fill up to current value) ---
-        val_angle = self._val_to_angle(self._value)
-        active_span = val_angle - self._arc_start
-        if abs(active_span) > 0.5:
-            arc_color = QColor(self.color)
-            p.setPen(QPen(arc_color, arc_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            p.drawArc(QRectF(cx - outer_r, cy - outer_r, outer_r * 2, outer_r * 2),
-                      int(self._arc_start * 16), int(active_span * 16))
-
-        # --- Tick marks ---
-        for i in range(self.num_ticks):
-            t = i / (self.num_ticks - 1) if self.num_ticks > 1 else 0
-            tick_angle = self._val_to_angle(self.min_val + t * (self.max_val - self.min_val))
-            tick_rad = tick_angle * math.pi / 180.0
-            ox = cx + (outer_r + 12 * s) * (-1) * math.sin(tick_rad)
-            oy = cy + (outer_r + 12 * s) * (-1) * (-math.cos(tick_rad))
-            ix_ = cx + (outer_r + 3 * s) * (-1) * math.sin(tick_rad)
-            iy_ = cy + (outer_r + 3 * s) * (-1) * (-math.cos(tick_rad))
-            p.setPen(QPen(QColor(130, 130, 130), tick_w))
-            p.drawLine(QPointF(ix_, iy_), QPointF(ox, oy))
-
-        # Tick labels (if provided)
-        if self.tick_labels:
-            p.setFont(QFont("Sans", max(5, int(7 * s))))
-            p.setPen(QColor(160, 160, 160))
-            step = max(1, self.num_ticks // len(self.tick_labels))
-            label_idx = 0
-            for i in range(0, self.num_ticks, step):
-                if label_idx >= len(self.tick_labels):
-                    break
-                t = i / (self.num_ticks - 1) if self.num_ticks > 1 else 0
-                tick_angle = self._val_to_angle(self.min_val + t * (self.max_val - self.min_val))
-                tick_rad = tick_angle * math.pi / 180.0
-                lx = cx + (outer_r + 24 * s) * (-1) * math.sin(tick_rad)
-                ly = cy + (outer_r + 24 * s) * (-1) * (-math.cos(tick_rad))
-                txt = self.tick_labels[label_idx]
-                fm = QFontMetrics(p.font())
-                tw = fm.horizontalAdvance(txt)
-                p.drawText(QPointF(lx - tw / 2, ly + 2 * s), txt)
-                label_idx += 1
-
-        # --- Knob body (dark brushed aluminum) ---
-        knob_grad = QRadialGradient(cx - 6 * s, cy - 6 * s, knob_r * 1.3)
-        knob_grad.setColorAt(0.0, QColor(72, 72, 78))
-        knob_grad.setColorAt(0.5, QColor(50, 50, 55))
-        knob_grad.setColorAt(1.0, QColor(34, 34, 38))
-        p.setBrush(QBrush(knob_grad))
-        p.setPen(QPen(QColor(26, 26, 30), max(1, 1.5 * s)))
-        p.drawEllipse(QPointF(cx, cy), knob_r, knob_r)
-
-        # --- Inner shadow ring ---
-        inner_shadow = QRadialGradient(cx, cy, knob_r - 2)
-        inner_shadow.setColorAt(0.85, QColor(0, 0, 0, 0))
-        inner_shadow.setColorAt(1.0, QColor(0, 0, 0, 60))
-        p.setBrush(QBrush(inner_shadow))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.drawEllipse(QPointF(cx, cy), knob_r - 1, knob_r - 1)
-
-        # --- Indicator line (pointer) ---
-        ptr_angle = self._val_to_angle(self._value)
-        ptr_rad = ptr_angle * 3.14159265 / 180.0
-        ptr_len = knob_r - 8 * s
-        px = cx + ptr_len * (-1) * math.sin(ptr_rad)
-        py = cy + ptr_len * (-1) * (-math.cos(ptr_rad))
-        p.setPen(QPen(QColor(255, 255, 255, 220), max(1, 2.5 * s),
-                     Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        p.drawLine(QPointF(cx, cy), QPointF(px, py))
-
-        # --- Center cap dot ---
-        cap_r = max(2, 5 * s)
-        cap_grad = QRadialGradient(cx, cy, cap_r)
-        cap_grad.setColorAt(0.0, QColor(60, 60, 65))
-        cap_grad.setColorAt(1.0, QColor(30, 30, 34))
-        p.setBrush(QBrush(cap_grad))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.drawEllipse(QPointF(cx, cy), cap_r, cap_r)
-
-        # --- Glow dot at arc tip ---
-        glow_r = max(3, 10 * s)
-        glow_x = cx + outer_r * (-1) * math.sin(ptr_rad)
-        glow_y = cy + outer_r * (-1) * (-math.cos(ptr_rad))
-        glow = QRadialGradient(glow_x, glow_y, glow_r * 1.2)
-        glow.setColorAt(0.0, QColor(self.color.red(), self.color.green(), self.color.blue(), 200))
-        glow.setColorAt(1.0, QColor(self.color.red(), self.color.green(), self.color.blue(), 0))
-        p.setBrush(QBrush(glow))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.drawEllipse(QPointF(glow_x, glow_y), glow_r, glow_r)
-
-        p.end()
-
-        # --- Label + value text below knob ---
-        p2 = QPainter(self)
-        p2.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-        # Value line (e.g. "32.0 CRF")
-        val_font_sz = max(6, int(13 * s))
-        p2.setFont(QFont("Consolas", val_font_sz, QFont.Weight.Bold))
-        val_color = QColor(self.color.red(), self.color.green(), self.color.blue())
-        p2.setPen(val_color)
-        val_text = f"{self._value:.0f} {self.unit}" if self.unit else f"{self._value:.0f}"
-        p2.drawText(QRectF(0, h - 38 * s, w, 20 * s), Qt.AlignmentFlag.AlignCenter, val_text)
-
-        # Label line (e.g. "Quality")
-        lbl_font_sz = max(5, int(9 * s))
-        p2.setFont(QFont("Consolas", lbl_font_sz, QFont.Weight.Bold))
-        p2.setPen(QColor(160, 160, 160))
-        p2.drawText(QRectF(0, h - 18 * s, w, 16 * s), Qt.AlignmentFlag.AlignCenter, self.label)
-        p2.end()
-
-    # --- Input handling ---
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._dragging = True
-            self._update_from_mouse(event.position())
-
-    def mouseMoveEvent(self, event):
-        if self._dragging:
-            self._update_from_mouse(event.position())
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._dragging = False
-
-    def wheelEvent(self, event):
-        delta = event.angleDelta().y()
-        step = (self.max_val - self.min_val) / max(1, self.num_ticks - 1)
-        if delta > 0:
-            self.setValue(self._value + step)
-        elif delta < 0:
-            self.setValue(self._value - step)
-
-    def _update_from_mouse(self, pos: QPointF):
-        cx = self.width() / 2
-        cy = self.height() / 2 - 4 * self._s
-        dx = pos.x() - cx
-        dy = pos.y() - cy
-        angle = math.degrees(math.atan2(dx, -dy))  # 0=north, CW positive
-        if angle < 0:
-            angle += 360
-        # Clamp to arc range: 210..510 (which is 210..360 and 0..150)
-        # Our arc: 210 degrees to -90 (=270) degrees clockwise
-        if angle < 210 and angle > 150:
-            # Dead zone at bottom (between 150 and 210)
-            # Push to nearest end
-            angle = 210 if abs(angle - 210) < abs(angle - 510) else 510
-        if angle > 360:
-            angle -= 360  # normalize back to 0..360
-        self.setValue(self._angle_to_val(angle))
+Data-driven configuration that replaces the v1 if/else codec chains.
+Pure data + pure functions — no PySide6, no I/O, no internal package
+dependencies. Safe to import from any context (incl. unit tests and
+the CLI --version path).
+"""
 
 
 # ──────────────────────────────────────────────
@@ -401,15 +171,18 @@ class VideoCodecProfile:
     default_crf: int
     # (crf, preset) -> av1an --video-params string. Passed to SvtAv1EncApp /
     # vpxenc / x265 as a CLI invocation, so ONLY CLI-accepted flags may
-    # appear here. Thread capping lives in ffmpeg_vargs_fn and in
-    # EncoderWorker's --workers.
-    params_fn: Callable[[int, int], str]          # (crf, preset) -> av1an video-params string
+    # appear here. Thread capping lives in ffmpeg_vargs_fn (where
+    # libsvtav1 is invoked as a library and accepts -threads) and in
+    # EncoderWorker's --workers count (av1an's chunk-parallel knob).
+    params_fn: Callable[[int, int], str]
     ffmpeg_vargs_fn: Callable[[int, int], list[str]]  # (crf, preset) -> ffmpeg -c:v args
     presets: list[str]           # Human-readable preset labels
     preset_map: dict[str, int]   # label -> internal preset value
     # v4.3.0: the codec_name ffprobe returns for files encoded with this
     # profile. Used by _output_already_encoded() to detect skip-existing.
-    # av1 → "av1", vp9 → "vp9", hevc → "hevc".
+    # av1 → "av1", vp9 → "vp9", hevc → "hevc". Verified against ffprobe
+    # output for each encoder; this is the codec_name field in the video
+    # stream's JSON, NOT the encoder_name (which would be "libsvtav1" etc).
     ffprobe_codec_name: str = ""
     # v4.6.0: hardware (NVENC) counterpart for this codec family. Empty
     # string = no hardware encoder exists for this family (VP9 has no
@@ -430,6 +203,12 @@ class VideoCodecProfile:
     # the selected GPU profile.
     gpu_family: str = ""
     gpu_encoders_by_api: dict[str, str] = field(default_factory=dict)
+    # v4.9.0: True for codec families av1an cannot drive at all (Theora —
+    # no av1an encoder exists). The UI forces the ffmpeg path for these
+    # regardless of the av1an toggle, greys the combo entry out when
+    # ffmpeg lacks the library, and resolve_gpu_encoder() stays on CPU
+    # (empty gpu_family). params_fn must never be called on this path.
+    ffmpeg_only: bool = False
 
 @dataclass
 class AudioProfile:
@@ -565,6 +344,67 @@ def _av1_nvenc_args(crf: int, preset: int) -> list[str]:
             "-pix_fmt", "yuv420p", "-g", "240"]
 
 
+# ── v4.9.0: Theora (OGV) — the inverted quality-scale wrapper ──
+#
+# libtheora grades quality with -q:v 0..31 where HIGHER is better — the
+# exact opposite of the CRF knob shared by every other codec family
+# (lower = better). Rather than bolt a parallel quality system onto the
+# UI, the worker and the skip-existing flow (all of which speak CRF),
+# Theora keeps crf_range=(18, 52) exactly like AV1/VP9, and its encoder
+# args are built through a translation wrapper that maps the knob value
+# onto the q-scale. Verified empirically against this project's ffmpeg
+# (libtheora via `ffmpeg -h encoder=libtheora` + size sweep): bitrate
+# rises monotonically with -q:v and saturates from ~31 upward, so the
+# map targets 0..31.
+#
+# Speed: libtheora has no x26x-style preset ladder, only -speed_level
+# 0..2 (0 = slowest/best). The PRESET combo maps onto that directly.
+# Pixel format: Theora is 4:2:0-only, so yuv420p is forced (10-bit and
+# 422/444 sources are converted by ffmpeg automatically).
+
+THEORA_Q_RANGE: tuple[int, int] = (0, 31)
+
+
+def theora_quality_from_crf(crf: int, crf_lo: int = 18, crf_hi: int = 52) -> int:
+    """Translate a shared-CRF-knob position into a libtheora -q:v value.
+
+    Pure linear inversion with input clamping: the knob's best position
+    (crf_lo) maps to the q-scale's best (31), the knob's worst (crf_hi)
+    to 0. Every 2 knob steps (the knob's snap tick) drops q by ~1.8, so
+    the default knob value of 26 lands at q 24 — high-quality archival
+    territory, consistent with the other families' 4.8.2 defaults.
+    """
+    lo, hi = THEORA_Q_RANGE
+    crf = max(crf_lo, min(crf_hi, crf))
+    t = (crf - crf_lo) / (crf_hi - crf_lo)
+    return round(hi - t * (hi - lo))
+
+
+def _theora_av1an_forbidden(crf: int, preset: int) -> str:
+    """params_fn guard — av1an has no Theora encoder.
+
+    The UI forces the ffmpeg path for ``ffmpeg_only`` profiles before the
+    chunk-parallel branch can ever run, so reaching this function means a
+    regression; raise loudly instead of feeding av1an a ``--encoder ""``
+    that fails deep in the chunk pipeline with an opaque CLI error.
+    """
+    raise RuntimeError(
+        "Theora has no av1an encoder — encode via the ffmpeg path "
+        "(profile is ffmpeg_only; chunk-parallel must be disabled for it)"
+    )
+
+
+def _theora_ffmpeg_args(crf: int, preset: int) -> list[str]:
+    """FFmpeg args for libtheora (v4.9.0 OGV output target)."""
+    speed = max(0, min(2, preset))  # -speed_level 0..2, clamp unknown presets
+    return [
+        "-c:v", "libtheora",
+        "-q:v", str(theora_quality_from_crf(crf)),
+        "-speed_level", str(speed),
+        "-pix_fmt", "yuv420p",
+    ]
+
+
 VIDEO_CODECS: list[VideoCodecProfile] = [
     VideoCodecProfile(
         label="AV1 (SVT-AV1)",
@@ -572,7 +412,11 @@ VIDEO_CODECS: list[VideoCodecProfile] = [
         ffmpeg_encoder="libsvtav1",
         container="mkv",
         crf_range=(18, 52),
-        default_crf=32,
+        # v4.8.2: CRF 32 delivers xvid-tier quality on grainy sources
+        # (blocky shadows, smeared detail — observed in hybrid GPU+CPU
+        # runs). 26 is the archival default; every -6 CRF buys roughly
+        # +50% bitrate.
+        default_crf=26,
         params_fn=_av1_params,
         ffmpeg_vargs_fn=_svtav1_ffmpeg_args,
         presets=["Slow (8)", "Medium (6)", "Fast (4)", "Faster (2)"],
@@ -593,7 +437,9 @@ VIDEO_CODECS: list[VideoCodecProfile] = [
         ffmpeg_encoder="libvpx-vp9",
         container="webm",
         crf_range=(18, 52),
-        default_crf=32,
+        # v4.8.2: cq-level is a 0-63 scale for libvpx-vp9; 32 sat mid-scale
+        # and matched the same "sloppy" reports as AV1's old 32.
+        default_crf=28,
         params_fn=_vp9_params,
         ffmpeg_vargs_fn=_vp9_ffmpeg_args,
         presets=["Slow (0)", "Medium (2)", "Fast (4)", "Faster (6)"],
@@ -610,7 +456,9 @@ VIDEO_CODECS: list[VideoCodecProfile] = [
         ffmpeg_encoder="libx265",
         container="mkv",
         crf_range=(18, 40),
-        default_crf=28,
+        # v4.8.2: 28 is ffmpeg's own default — fine for casual use, soft for
+        # an archival target. 24 is the high-quality tier (≈ +60% bitrate).
+        default_crf=24,
         params_fn=_x265_params,
         ffmpeg_vargs_fn=_x265_ffmpeg_args,
         presets=["Slow (5)", "Medium (7)", "Fast (9)", "Faster (10)"],
@@ -624,6 +472,27 @@ VIDEO_CODECS: list[VideoCodecProfile] = [
         gpu_family="hevc",
         gpu_encoders_by_api={"nvenc": "hevc_nvenc", "qsv": "hevc_qsv",
                              "vaapi": "hevc_vaapi"},
+    ),
+    # v4.9.0: Theora — the legacy open-source pairing (Ogg Theora +
+    # Vorbis), kept alive for compatibility with old players/portals.
+    # ffmpeg-only: av1an has no Theora encoder, no GPU exists for it, and
+    # its -q:v quality scale is inverted relative to CRF (see the wrapper
+    # section above). Canonical container is OGV; MKV can also hold it
+    # (soft warning), MP4/WebM cannot (hard block — see compat rules).
+    VideoCodecProfile(
+        label="Theora (OGV)",
+        av1an_encoder="",
+        ffmpeg_encoder="libtheora",
+        container="ogv",
+        crf_range=(18, 52),
+        default_crf=26,  # → -q:v 24 via theora_quality_from_crf
+        params_fn=_theora_av1an_forbidden,
+        ffmpeg_vargs_fn=_theora_ffmpeg_args,
+        presets=["Best (0)", "Medium (1)", "Fast (2)"],
+        preset_map={"Best (0)": 0, "Medium (1)": 1, "Fast (2)": 2},
+        ffprobe_codec_name="theora",  # skip-existing detection
+        gpu_family="",  # no hardware Theora encoder on any API
+        ffmpeg_only=True,
     ),
 ]
 
@@ -660,6 +529,10 @@ CONTAINER_PROFILES: list[ContainerProfile] = [
     # MP4 is required for IAMF audio (MKV/WebM cannot mux the IAMF codec).
     # Also useful as a more universally compatible output container.
     ContainerProfile(label="MP4",            ext="mp4"),
+    # v4.9.0: OGV — the Ogg Theora container. Video must be Theora (the
+    # Ogg muxer rejects every other video codec this app offers); audio
+    # can be Vorbis, Opus or FLAC (all standard in Ogg), but not IAMF.
+    ContainerProfile(label="OGV (Ogg)",      ext="ogv"),
 ]
 
 
@@ -699,6 +572,9 @@ FFMPEG_LIB_KEY_MAP: dict[str, str] = {
     "hevc_qsv":   "hevc_qsv",
     "h264_qsv":   "h264_qsv",
     "av1_qsv":    "av1_qsv",
+    # v4.9.0: Theora (OGV target). Probed alongside the software encoders
+    # by _probe_ffmpeg_libs(); a missing libtheora greys out the codec.
+    "libtheora":  "libtheora",
 }
 
 
@@ -760,246 +636,19 @@ SUBTITLE_OPTIONS = [
 ]
 
 
-DEFAULT_INPUT_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".ts", ".m4v", ".flv", ".wmv", ".webm", ".mpg", ".mpeg"}
+# v4.8.2: added .vob (DVD rips, MPEG-PS), .xvid (AVI/ASP rips) and .ogv
+# (Ogg/Theora archives) — legacy sources exactly what this tool exists to
+# re-encode; leaving them out of the filter meant they were silently skipped.
+DEFAULT_INPUT_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".ts", ".m4v", ".flv", ".wmv", ".webm", ".mpg", ".mpeg", ".vob", ".xvid", ".ogv"}
 
+# ════════════════════════════════════════════════════════════════════════════
+# ═══ cpu_topology ═══
+# ════════════════════════════════════════════════════════════════════════════
+"""CPU topology detection (physical cores, not hyperthreads).
 
-# ──────────────────────────────────────────────
-#  LICENSE NOTICES — third-party components invoked by this application.
-#
-#  Each entry is a tuple of (tool name, SPDX identifier, short attribution,
-#  full notice). The short form is used for the startup banner and the
-#  pre-transcode summary; the full form is shown in the About dialog.
-#
-#  This application is a thin orchestration layer; it does not incorporate
-#  the source code of any of these tools. The license obligations of each
-#  tool therefore flow through to the end user independently, and this
-#  registry exists to make those obligations visible at runtime.
-# ──────────────────────────────────────────────
-
-@dataclass(frozen=True)
-class LicenseNotice:
-    """Immutable descriptor for a third-party component license.
-
-    SEI CERT MSC04-C spirit: secrets and licensing data are not duplicated
-    across the codebase; the canonical source is this table.
-    """
-    name: str            # e.g. "FFmpeg"
-    spdx: str            # e.g. "LGPL-2.1-or-later"
-    home_url: str        # canonical upstream URL
-    short: str           # one-line attribution shown in banners
-    full: str            # multi-line notice shown in About dialog
-
-
-LICENSE_NOTICES: tuple[LicenseNotice, ...] = (
-    LicenseNotice(
-        name="FFmpeg",
-        spdx="LGPL-2.1-or-later (or GPL-2.0-or-later with --enable-gpl)",
-        home_url="https://ffmpeg.org",
-        short="FFmpeg (LGPL-2.1+, GPL build flags noted at runtime)",
-        full=(
-            "FFmpeg\n"
-            "Copyright (c) FFmpeg developers\n"
-            "Licensed under LGPL-2.1-or-later; the build's effective license\n"
-            "may upgrade to GPL-2.0-or-later when --enable-gpl or any GPL-only\n"
-            "library (libx264, libx265, libfdk-aac) is configured in.\n"
-            "Source: https://ffmpeg.org\n"
-            "License: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html"
-        ),
-    ),
-    LicenseNotice(
-        name="av1an",
-        spdx="GPL-3.0-or-later",
-        home_url="https://github.com/master-of-zen/av1an",
-        short="av1an (GPL-3.0+)",
-        full=(
-            "av1an — Av1an is a frame-parallel AV1/VP9/x265 encoder\n"
-            "Copyright (c) master-of-zen and contributors\n"
-            "Licensed under GPL-3.0-or-later.\n"
-            "Source: https://github.com/master-of-zen/av1an\n"
-            "License: https://www.gnu.org/licenses/gpl-3.0.html"
-        ),
-    ),
-    LicenseNotice(
-        name="VapourSynth",
-        spdx="LGPL-2.1-or-later",
-        home_url="https://www.vapoursynth.com",
-        short="VapourSynth (LGPL-2.1+)",
-        full=(
-            "VapourSynth — a video processing framework\n"
-            "Copyright (c) Fredrik Mellbin and contributors\n"
-            "Licensed under LGPL-2.1-or-later.\n"
-            "Source: https://github.com/vapoursynth/vapoursynth\n"
-            "License: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html"
-        ),
-    ),
-    LicenseNotice(
-        name="SVT-AV1",
-        spdx="BSD-3-Clause AND PMK-2-Clause",
-        home_url="https://gitlab.com/AOMediaCodec/SVT-AV1",
-        short="SVT-AV1 (BSD-3-Clause, AOMedia)",
-        full=(
-            "SVT-AV1 — Scalable Video Technology for AV1\n"
-            "Copyright (c) Alliance for Open Media and contributors\n"
-            "Licensed under BSD-3-Clause and the AOMedia Patent License.\n"
-            "Source: https://gitlab.com/AOMediaCodec/SVT-AV1\n"
-            "License: https://opensource.org/license/bsd-3-clause"
-        ),
-    ),
-    LicenseNotice(
-        name="libvpx",
-        spdx="BSD-3-Clause",
-        home_url="https://github.com/webmproject/libvpx",
-        short="libvpx / VP9 (BSD-3-Clause)",
-        full=(
-            "libvpx — VP8/VP9 codec library\n"
-            "Copyright (c) The WebM Project authors\n"
-            "Licensed under BSD-3-Clause.\n"
-            "Source: https://github.com/webmproject/libvpx\n"
-            "License: https://opensource.org/license/bsd-3-clause"
-        ),
-    ),
-    LicenseNotice(
-        name="x265",
-        spdx="GPL-2.0-or-later (commercial license available)",
-        home_url="https://bitbucket.org/multicoreware/x265_git",
-        short="x265 / HEVC (GPL-2.0+)",
-        full=(
-            "x265 — HEVC encoder\n"
-            "Copyright (c) MulticoreWare, Inc and contributors\n"
-            "Licensed under GPL-2.0-or-later; a commercial license is\n"
-            "available from MulticoreWare for non-GPL distribution.\n"
-            "Source: https://bitbucket.org/multicoreware/x265_git\n"
-            "License: https://www.gnu.org/licenses/old-licenses/gpl-2.0.html"
-        ),
-    ),
-    LicenseNotice(
-        name="libopus",
-        spdx="BSD-3-Clause",
-        home_url="https://opus-codec.org",
-        short="libopus / Opus (BSD-3-Clause)",
-        full=(
-            "libopus — Opus audio codec (IETF RFC 6716)\n"
-            "Copyright (c) Xiph.Org Foundation, Skype Limited, Mozilla,\n"
-            "and contributors\n"
-            "Licensed under BSD-3-Clause.\n"
-            "Source: https://github.com/xiph/opus\n"
-            "License: https://opensource.org/license/bsd-3-clause"
-        ),
-    ),
-    LicenseNotice(
-        name="libvorbis",
-        spdx="BSD-3-Clause",
-        home_url="https://xiph.org/vorbis",
-        short="libvorbis / Vorbis (BSD-3-Clause)",
-        full=(
-            "libvorbis — Vorbis audio codec\n"
-            "Copyright (c) Xiph.Org Foundation and contributors\n"
-            "Licensed under BSD-3-Clause.\n"
-            "Source: https://github.com/xiph/vorbis\n"
-            "License: https://opensource.org/license/bsd-3-clause"
-        ),
-    ),
-    LicenseNotice(
-        name="libFLAC",
-        spdx="BSD-3-Clause",
-        home_url="https://xiph.org/flac",
-        short="libFLAC / FLAC (BSD-3-Clause)",
-        full=(
-            "libFLAC — Free Lossless Audio Codec\n"
-            "Copyright (c) Xiph.Org Foundation and contributors\n"
-            "Licensed under BSD-3-Clause.\n"
-            "Source: https://github.com/xiph/flac\n"
-            "License: https://opensource.org/license/bsd-3-clause"
-        ),
-    ),
-    LicenseNotice(
-        name="libiamf",
-        spdx="BSD-2-Clause",
-        home_url="https://github.com/AOMediaCodec/libiamf",
-        short="libiamf / IAMF (BSD-2-Clause, AOMedia)",
-        full=(
-            "libiamf — AOMedia Immersive Audio Model and Formats\n"
-            "Copyright (c) Alliance for Open Media and contributors\n"
-            "Licensed under BSD-2-Clause.\n"
-            "Source: https://github.com/AOMediaCodec/libiamf\n"
-            "License: https://opensource.org/license/bsd-2-clause"
-        ),
-    ),
-    LicenseNotice(
-        name="Qt / PySide6",
-        spdx="LGPL-3.0-only (commercial available from The Qt Company)",
-        home_url="https://www.qt.io",
-        short="Qt / PySide6 (LGPL-3.0)",
-        full=(
-            "Qt — application framework\n"
-            "Copyright (c) The Qt Company Ltd and contributors\n"
-            "Licensed under LGPL-3.0-only; a commercial license is available.\n"
-            "Source: https://www.qt.io\n"
-            "License: https://www.gnu.org/licenses/lgpl-3.0.html"
-        ),
-    ),
-    LicenseNotice(
-        name="Python",
-        spdx="PSF-2.0",
-        home_url="https://www.python.org",
-        short="Python (PSF License)",
-        full=(
-            "Python — programming language\n"
-            "Copyright (c) Python Software Foundation\n"
-            "Licensed under the PSF License Agreement.\n"
-            "Source: https://www.python.org\n"
-            "License: https://docs.python.org/3/license.html"
-        ),
-    ),
-)
-
-
-def active_license_notices(env) -> list[LicenseNotice]:
-    """Return the subset of LICENSE_NOTICES that apply to the running
-    environment. Determined by which tools / libraries env reports as
-    present. Always includes FFmpeg, Python, and Qt (framework deps).
-
-    Data-driven dispatch: avoids a per-tool if/elif chain by looking up
-    each notice's presence in env attributes via a small table.
-    """
-    presence_rules: tuple[tuple[str, bool], ...] = (
-        ("FFmpeg",        bool(getattr(env, "ffmpeg_path", None))),
-        ("av1an",         bool(getattr(env, "av1an_path", None))),
-        ("VapourSynth",   bool(getattr(env, "vs_version", None))),
-        ("SVT-AV1",       bool(getattr(env, "av1an_flags", {}).get("svt_name"))),
-        ("libvpx",        bool(getattr(env, "ffmpeg_libs", {}).get("libvpx"))),
-        ("x265",          bool(getattr(env, "ffmpeg_libs", {}).get("libx265"))),
-        ("libopus",       bool(getattr(env, "ffmpeg_libs", {}).get("libopus"))),
-        ("libvorbis",     bool(getattr(env, "ffmpeg_libs", {}).get("libvorbis"))),
-        ("libFLAC",       bool(getattr(env, "ffmpeg_libs", {}).get("flac"))),
-        ("libiamf",       bool(getattr(env, "ffmpeg_libs", {}).get("libiamf"))),
-        ("Qt / PySide6",  True),   # framework, always present
-        ("Python",        True),
-    )
-    active_names = {name for name, present in presence_rules if present}
-    return [n for n in LICENSE_NOTICES if n.name in active_names]
-
-
-def license_banner_short(notices: list[LicenseNotice]) -> str:
-    """One-line summary suitable for a status bar or log header."""
-    return " | ".join(n.short for n in notices)
-
-
-def license_banner_full(notices: list[LicenseNotice]) -> str:
-    """Multi-line text block suitable for an About / Licenses dialog."""
-    sep = "─" * 60
-    blocks = [sep, "  OPEN SOURCE LICENSE ATTRIBUTIONS", sep]
-    for n in notices:
-        blocks.append(n.full)
-        blocks.append(sep)
-    blocks.append(
-        "This application invokes these tools as external processes.\n"
-        "Source code of each tool is NOT bundled with this application.\n"
-        "For the full text of each license, follow the upstream URL cited\n"
-        "above. Questions about redistribution rights should be directed\n"
-        "to the upstream projects."
-    )
-    return "\n".join(blocks)
+Reads /sys/devices/system/cpu/* and falls back to ``lscpu``. Pure
+stdlib; no internal package dependencies.
+"""
 
 
 # ──────────────────────────────────────────────
@@ -1111,6 +760,16 @@ def detect_cpu_topology() -> CpuTopology:
         threads_per_core=tpc,
         model_name=model,
     )
+
+# ════════════════════════════════════════════════════════════════════════════
+# ═══ distro_probe ═══
+# ════════════════════════════════════════════════════════════════════════════
+"""Linux distro detection and per-distro profile registry.
+
+Replaces the v1 250-line if/elif chain with a tuple-of-dataclasses
+table (``DISTRO_REGISTRY``). Adding a new distro is a one-row change.
+Pure stdlib; no internal package dependencies.
+"""
 
 
 # ──────────────────────────────────────────────
@@ -1428,6 +1087,981 @@ def detect_distro() -> DistroProfile:
         notes=entry.notes,
     )
 
+# ════════════════════════════════════════════════════════════════════════════
+# ═══ license_registry ═══
+# ════════════════════════════════════════════════════════════════════════════
+"""License notice registry for third-party components.
+
+Holds the canonical ``LicenseNotice`` table + helpers that filter the
+notices down to the ones active in the running environment. Pure data
++ pure functions; the ``env`` parameter is duck-typed so this module
+does not import ``EnvProbe`` (avoids a circular dependency).
+"""
+
+
+# ──────────────────────────────────────────────
+#  LICENSE NOTICES — third-party components invoked by this application.
+#
+#  Each entry is a tuple of (tool name, SPDX identifier, short attribution,
+#  full notice). The short form is used for the startup banner and the
+#  pre-transcode summary; the full form is shown in the About dialog.
+#
+#  This application is a thin orchestration layer; it does not incorporate
+#  the source code of any of these tools. The license obligations of each
+#  tool therefore flow through to the end user independently, and this
+#  registry exists to make those obligations visible at runtime.
+# ──────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class LicenseNotice:
+    """Immutable descriptor for a third-party component license.
+
+    SEI CERT MSC04-C spirit: secrets and licensing data are not duplicated
+    across the codebase; the canonical source is this table.
+    """
+    name: str            # e.g. "FFmpeg"
+    spdx: str            # e.g. "LGPL-2.1-or-later"
+    home_url: str        # canonical upstream URL
+    short: str           # one-line attribution shown in banners
+    full: str            # multi-line notice shown in About dialog
+
+
+LICENSE_NOTICES: tuple[LicenseNotice, ...] = (
+    LicenseNotice(
+        name="FFmpeg",
+        spdx="LGPL-2.1-or-later (or GPL-2.0-or-later with --enable-gpl)",
+        home_url="https://ffmpeg.org",
+        short="FFmpeg (LGPL-2.1+, GPL build flags noted at runtime)",
+        full=(
+            "FFmpeg\n"
+            "Copyright (c) FFmpeg developers\n"
+            "Licensed under LGPL-2.1-or-later; the build's effective license\n"
+            "may upgrade to GPL-2.0-or-later when --enable-gpl or any GPL-only\n"
+            "library (libx264, libx265, libfdk-aac) is configured in.\n"
+            "Source: https://ffmpeg.org\n"
+            "License: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html"
+        ),
+    ),
+    LicenseNotice(
+        name="av1an",
+        spdx="GPL-3.0-or-later",
+        home_url="https://github.com/master-of-zen/av1an",
+        short="av1an (GPL-3.0+)",
+        full=(
+            "av1an — Av1an is a frame-parallel AV1/VP9/x265 encoder\n"
+            "Copyright (c) master-of-zen and contributors\n"
+            "Licensed under GPL-3.0-or-later.\n"
+            "Source: https://github.com/master-of-zen/av1an\n"
+            "License: https://www.gnu.org/licenses/gpl-3.0.html"
+        ),
+    ),
+    LicenseNotice(
+        name="VapourSynth",
+        spdx="LGPL-2.1-or-later",
+        home_url="https://www.vapoursynth.com",
+        short="VapourSynth (LGPL-2.1+)",
+        full=(
+            "VapourSynth — a video processing framework\n"
+            "Copyright (c) Fredrik Mellbin and contributors\n"
+            "Licensed under LGPL-2.1-or-later.\n"
+            "Source: https://github.com/vapoursynth/vapoursynth\n"
+            "License: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html"
+        ),
+    ),
+    LicenseNotice(
+        name="SVT-AV1",
+        spdx="BSD-3-Clause AND PMK-2-Clause",
+        home_url="https://gitlab.com/AOMediaCodec/SVT-AV1",
+        short="SVT-AV1 (BSD-3-Clause, AOMedia)",
+        full=(
+            "SVT-AV1 — Scalable Video Technology for AV1\n"
+            "Copyright (c) Alliance for Open Media and contributors\n"
+            "Licensed under BSD-3-Clause and the AOMedia Patent License.\n"
+            "Source: https://gitlab.com/AOMediaCodec/SVT-AV1\n"
+            "License: https://opensource.org/license/bsd-3-clause"
+        ),
+    ),
+    LicenseNotice(
+        name="libvpx",
+        spdx="BSD-3-Clause",
+        home_url="https://github.com/webmproject/libvpx",
+        short="libvpx / VP9 (BSD-3-Clause)",
+        full=(
+            "libvpx — VP8/VP9 codec library\n"
+            "Copyright (c) The WebM Project authors\n"
+            "Licensed under BSD-3-Clause.\n"
+            "Source: https://github.com/webmproject/libvpx\n"
+            "License: https://opensource.org/license/bsd-3-clause"
+        ),
+    ),
+    LicenseNotice(
+        name="x265",
+        spdx="GPL-2.0-or-later (commercial license available)",
+        home_url="https://bitbucket.org/multicoreware/x265_git",
+        short="x265 / HEVC (GPL-2.0+)",
+        full=(
+            "x265 — HEVC encoder\n"
+            "Copyright (c) MulticoreWare, Inc and contributors\n"
+            "Licensed under GPL-2.0-or-later; a commercial license is\n"
+            "available from MulticoreWare for non-GPL distribution.\n"
+            "Source: https://bitbucket.org/multicoreware/x265_git\n"
+            "License: https://www.gnu.org/licenses/old-licenses/gpl-2.0.html"
+        ),
+    ),
+    LicenseNotice(
+        name="libopus",
+        spdx="BSD-3-Clause",
+        home_url="https://opus-codec.org",
+        short="libopus / Opus (BSD-3-Clause)",
+        full=(
+            "libopus — Opus audio codec (IETF RFC 6716)\n"
+            "Copyright (c) Xiph.Org Foundation, Skype Limited, Mozilla,\n"
+            "and contributors\n"
+            "Licensed under BSD-3-Clause.\n"
+            "Source: https://github.com/xiph/opus\n"
+            "License: https://opensource.org/license/bsd-3-clause"
+        ),
+    ),
+    LicenseNotice(
+        name="libvorbis",
+        spdx="BSD-3-Clause",
+        home_url="https://xiph.org/vorbis",
+        short="libvorbis / Vorbis (BSD-3-Clause)",
+        full=(
+            "libvorbis — Vorbis audio codec\n"
+            "Copyright (c) Xiph.Org Foundation and contributors\n"
+            "Licensed under BSD-3-Clause.\n"
+            "Source: https://github.com/xiph/vorbis\n"
+            "License: https://opensource.org/license/bsd-3-clause"
+        ),
+    ),
+    LicenseNotice(
+        name="libFLAC",
+        spdx="BSD-3-Clause",
+        home_url="https://xiph.org/flac",
+        short="libFLAC / FLAC (BSD-3-Clause)",
+        full=(
+            "libFLAC — Free Lossless Audio Codec\n"
+            "Copyright (c) Xiph.Org Foundation and contributors\n"
+            "Licensed under BSD-3-Clause.\n"
+            "Source: https://github.com/xiph/flac\n"
+            "License: https://opensource.org/license/bsd-3-clause"
+        ),
+    ),
+    LicenseNotice(
+        name="libiamf",
+        spdx="BSD-2-Clause",
+        home_url="https://github.com/AOMediaCodec/libiamf",
+        short="libiamf / IAMF (BSD-2-Clause, AOMedia)",
+        full=(
+            "libiamf — AOMedia Immersive Audio Model and Formats\n"
+            "Copyright (c) Alliance for Open Media and contributors\n"
+            "Licensed under BSD-2-Clause.\n"
+            "Source: https://github.com/AOMediaCodec/libiamf\n"
+            "License: https://opensource.org/license/bsd-2-clause"
+        ),
+    ),
+    LicenseNotice(
+        name="Qt / PySide6",
+        spdx="LGPL-3.0-only (commercial available from The Qt Company)",
+        home_url="https://www.qt.io",
+        short="Qt / PySide6 (LGPL-3.0)",
+        full=(
+            "Qt — application framework\n"
+            "Copyright (c) The Qt Company Ltd and contributors\n"
+            "Licensed under LGPL-3.0-only; a commercial license is available.\n"
+            "Source: https://www.qt.io\n"
+            "License: https://www.gnu.org/licenses/lgpl-3.0.html"
+        ),
+    ),
+    LicenseNotice(
+        name="Python",
+        spdx="PSF-2.0",
+        home_url="https://www.python.org",
+        short="Python (PSF License)",
+        full=(
+            "Python — programming language\n"
+            "Copyright (c) Python Software Foundation\n"
+            "Licensed under the PSF License Agreement.\n"
+            "Source: https://www.python.org\n"
+            "License: https://docs.python.org/3/license.html"
+        ),
+    ),
+)
+
+
+def active_license_notices(env) -> list[LicenseNotice]:
+    """Return the subset of LICENSE_NOTICES that apply to the running
+    environment. Determined by which tools / libraries env reports as
+    present. Always includes FFmpeg, Python, and Qt (framework deps).
+
+    Data-driven dispatch: avoids a per-tool if/elif chain by looking up
+    each notice's presence in env attributes via a small table.
+    """
+    presence_rules: tuple[tuple[str, bool], ...] = (
+        ("FFmpeg",        bool(getattr(env, "ffmpeg_path", None))),
+        ("av1an",         bool(getattr(env, "av1an_path", None))),
+        ("VapourSynth",   bool(getattr(env, "vs_version", None))),
+        ("SVT-AV1",       bool(getattr(env, "av1an_flags", {}).get("svt_name"))),
+        ("libvpx",        bool(getattr(env, "ffmpeg_libs", {}).get("libvpx"))),
+        ("x265",          bool(getattr(env, "ffmpeg_libs", {}).get("libx265"))),
+        ("libopus",       bool(getattr(env, "ffmpeg_libs", {}).get("libopus"))),
+        ("libvorbis",     bool(getattr(env, "ffmpeg_libs", {}).get("libvorbis"))),
+        ("libFLAC",       bool(getattr(env, "ffmpeg_libs", {}).get("flac"))),
+        ("libiamf",       bool(getattr(env, "ffmpeg_libs", {}).get("libiamf"))),
+        ("Qt / PySide6",  True),   # framework, always present
+        ("Python",        True),
+    )
+    active_names = {name for name, present in presence_rules if present}
+    return [n for n in LICENSE_NOTICES if n.name in active_names]
+
+
+def license_banner_short(notices: list[LicenseNotice]) -> str:
+    """One-line summary suitable for a status bar or log header."""
+    return " | ".join(n.short for n in notices)
+
+
+def license_banner_full(notices: list[LicenseNotice]) -> str:
+    """Multi-line text block suitable for an About / Licenses dialog."""
+    sep = "─" * 60
+    blocks = [sep, "  OPEN SOURCE LICENSE ATTRIBUTIONS", sep]
+    for n in notices:
+        blocks.append(n.full)
+        blocks.append(sep)
+    blocks.append(
+        "This application invokes these tools as external processes.\n"
+        "Source code of each tool is NOT bundled with this application.\n"
+        "For the full text of each license, follow the upstream URL cited\n"
+        "above. Questions about redistribution rights should be directed\n"
+        "to the upstream projects."
+    )
+    return "\n".join(blocks)
+
+# ════════════════════════════════════════════════════════════════════════════
+# ═══ gpu_profiles ═══
+# ════════════════════════════════════════════════════════════════════════════
+"""GPU capability profiles (v4.8.0) — combined card generations.
+
+Cards within the same hardware-encoder generation are functionally
+identical for transcoding, so the dropdown lists CAPABILITY CLASSES,
+not individual SKUs: one Pascal entry covers the GTX 10-series, Tesla
+P40/P4/P100 and mobile chips; one Turing entry covers RTX 20-series,
+GTX 16-series, the Tesla T4 and the crypto-era CMP 30/40/50HX cards.
+
+Oddballs are included with their real capabilities:
+  - CMP 90HX is GA102-based (Ampere NVENC), but CMP 170HX is GA100-based
+    and has NO NVENC at all (like A100/V100/H100 compute boards).
+  - Intel Arc (QSV) and AMD RDNA (VAAPI) cover the rest of the trending
+    list; RDNA 3 added AV1 encode, RDNA 1/2 and GCN can only encode
+    H.264/HEVC.
+
+Pure data + pure functions: no I/O, safe to import anywhere.
+"""
+
+
+
+# ──────────────────────────────────────────────
+#  GPU PROFILES
+# ──────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class GpuProfile:
+    key: str                    # stable id (CLI/UI)
+    label: str                  # dropdown entry
+    vendor: str                 # nvidia | amd | intel | none
+    api: str                    # nvenc | vaapi | qsv | none
+    # codec family → ffmpeg encoder name
+    encoders: dict[str, str]
+    # case-insensitive substrings matched against the detected GPU name
+    # (nvidia-smi / lspci) for auto-detection. First match wins; lists
+    # are ordered most-specific first.
+    match: tuple[str, ...] = ()
+    notes: str = ""
+    # extra args that must come BEFORE -i (hardware device init)
+    hw_device_args: tuple[str, ...] = ()
+    # filter-chain fragment required before the encoder (vaapi hwupload)
+    filter_tail: tuple[str, ...] = ()
+
+
+# NVENC encoders by generation class. Quality control: -rc vbr -cq N
+# (-b:v 0). 8-bit yuv420p everywhere — Pascal 10-bit HEVC runs at half
+# speed and the archival targets here are 8-bit sources.
+_NV = {"h264": "h264_nvenc", "hevc": "hevc_nvenc"}
+
+GPU_PROFILES: list[GpuProfile] = [
+    GpuProfile(
+        key="nv-kepler-maxwell",
+        label="NVIDIA Kepler / Maxwell 1.0 (GTX 600/700/800M) — H.264 only",
+        vendor="nvidia", api="nvenc",
+        encoders={"h264": "h264_nvenc"},
+        match=("GTX 6", "GTX 7", "GT 7", "GTX 8", "GT 8", "840M", "860M", "750"),
+        notes="First NVENC generations: H.264 only, no HEVC.",
+    ),
+    GpuProfile(
+        key="nv-pascal",
+        label="NVIDIA Pascal (GTX 10-series, TITAN Xp, Tesla P40/P4/P100) — H.264 + HEVC 8/10-bit",
+        vendor="nvidia", api="nvenc",
+        encoders=dict(_NV),
+        match=("GTX 10", "1070", "1080", "1060", "1050", "TITAN Xp",
+               "Tesla P40", "Tesla P4", "P100", "Quadro P"),
+        notes="Pascal NVENC: HEVC Main/Main10. 10-bit runs at ~half speed.",
+    ),
+    GpuProfile(
+        key="nv-turing",
+        label="NVIDIA Turing (RTX 20-series, GTX 16-series, Tesla T4, CMP 30/40/50HX) — H.264 + HEVC + B-frames",
+        vendor="nvidia", api="nvenc",
+        encoders=dict(_NV),
+        match=("RTX 20", "GTX 16", "2060", "2070", "2080", "1660", "1650",
+               "Tesla T4", "CMP 30", "CMP 40", "CMP 50"),
+        notes="Turing NVENC: first gen with HEVC B-frames; big quality jump.",
+    ),
+    GpuProfile(
+        key="nv-compute",
+        label="NVIDIA data-center compute (V100/A100/H100, CMP 170HX) — no NVENC (CPU path)",
+        vendor="nvidia", api="none",
+        encoders={},
+        match=("V100", "A100", "H100", "B200", "GB200", "CMP 170"),
+        notes="Compute boards ship without NVENC silicon. CMP 170HX is "
+              "GA100-based — the fastest mining card that cannot hardware-encode.",
+    ),
+    GpuProfile(
+        key="nv-ampere",
+        label="NVIDIA Ampere (RTX 30-series, A10/A40/A2, CMP 90HX) — H.264 + HEVC (no AV1 encode)",
+        vendor="nvidia", api="nvenc",
+        encoders=dict(_NV),
+        match=("RTX 30", "3090", "3080", "3070", "3060", "3050",
+               "A10", "A40", "CMP 90"),
+        notes="Ampere added AV1 DECODE but not encode — AV1 stays on CPU.",
+    ),
+    GpuProfile(
+        key="nv-ada",
+        label="NVIDIA Ada / Blackwell (RTX 40/50-series, L4/L40) — H.264 + HEVC + AV1 10-bit",
+        vendor="nvidia", api="nvenc",
+        encoders={"h264": "h264_nvenc", "hevc": "hevc_nvenc", "av1": "av1_nvenc"},
+        match=("RTX 40", "RTX 50", "4090", "4080", "4070", "4060",
+               "5090", "5080", "5070", "5060", "L4", "L40"),
+        notes="Ada introduced AV1 NVENC; Blackwell doubles AV1 throughput.",
+    ),
+    GpuProfile(
+        key="intel-arc",
+        label="Intel Arc (Alchemist A-series, Battlemage B-series) — QSV: H.264 + HEVC + AV1",
+        vendor="intel", api="qsv",
+        encoders={"h264": "h264_qsv", "hevc": "hevc_qsv", "av1": "av1_qsv"},
+        match=("Arc A", "Arc B", "A380", "A750", "A770", "B570", "B580"),
+        notes="Arc media engines encode AV1 8/10-bit — best value encode card.",
+    ),
+    GpuProfile(
+        key="intel-xe",
+        label="Intel Iris / UHD integrated (Gen9–Xe) — QSV: H.264 + HEVC",
+        vendor="intel", api="qsv",
+        encoders={"h264": "h264_qsv", "hevc": "hevc_qsv"},
+        match=("Iris", "UHD", "HD Graphics"),
+        notes="Integrated media engines; HEVC 8/10-bit, no AV1 encode.",
+    ),
+    GpuProfile(
+        key="amd-rdna3",
+        label="AMD RDNA 3 (RX 7000-series) — VAAPI: H.264 + HEVC + AV1",
+        vendor="amd", api="vaapi",
+        encoders={"h264": "h264_vaapi", "hevc": "hevc_vaapi", "av1": "av1_vaapi"},
+        match=("RX 7", "7900", "7800", "7700", "7600"),
+        notes="RDNA 3 VCN: first AMD generation with AV1 encode.",
+    ),
+    GpuProfile(
+        key="amd-rdna12",
+        label="AMD RDNA 1/2 (RX 5000/6000-series) — VAAPI: H.264 + HEVC (AV1 decode only)",
+        vendor="amd", api="vaapi",
+        encoders={"h264": "h264_vaapi", "hevc": "hevc_vaapi"},
+        match=("RX 5", "RX 6", "5700", "5600", "6800", "6700", "6600", "6500"),
+        notes="RDNA 2 has AV1 decode only — AV1 encode stays on CPU.",
+    ),
+    GpuProfile(
+        key="amd-gcn",
+        label="AMD GCN 4/5 / Vega (RX 400/500, Vega 56/64) — VAAPI: H.264 + HEVC",
+        vendor="amd", api="vaapi",
+        encoders={"h264": "h264_vaapi", "hevc": "hevc_vaapi"},
+        match=("RX 4", "RX 5", "Vega", "580", "570", "480", "470", "64", "56"),
+        notes="The classic crypto-era mining cards (Polaris/Vega).",
+    ),
+    GpuProfile(
+        key="cpu",
+        label="None (CPU-only encode)",
+        vendor="none", api="none",
+        encoders={},
+    ),
+]
+
+_GPU_PROFILES_BY_KEY: dict[str, GpuProfile] = {p.key: p for p in GPU_PROFILES}
+
+
+def gpu_profile_by_key(key: str | None) -> GpuProfile | None:
+    if not key:
+        return None
+    return _GPU_PROFILES_BY_KEY.get(key)
+
+
+def match_gpu_profile(gpu_name: str) -> GpuProfile | None:
+    """Best-effort auto-detection from a GPU name string (nvidia-smi or
+    lspci output). Case-insensitive; first matching profile wins (the
+    match lists are ordered most-specific first, and the compute boards
+    are matched before the consumer generations they share names with —
+    e.g. 'CMP 170HX' must not hit the Ampere 'A10' style entries)."""
+    if not gpu_name:
+        return None
+    name = gpu_name.lower()
+    for profile in GPU_PROFILES:
+        for frag in profile.match:
+            if frag.lower() in name:
+                return profile
+    return None
+
+
+# ──────────────────────────────────────────────
+#  FFMPEG ARG HELPERS (per hardware API)
+# ──────────────────────────────────────────────
+
+def encoder_for_family(profile: GpuProfile | None, family: str) -> str | None:
+    """Hardware encoder name for a codec family on this profile, or None."""
+    if not profile or profile.api == "none":
+        return None
+    return profile.encoders.get(family)
+
+
+def resolve_vaapi_device() -> str:
+    """First render node, or the classic fallback path. (Best-effort I/O —
+    callers that need purity pass the result into encoder_pre_args.)"""
+    import glob
+    nodes = sorted(glob.glob("/dev/dri/renderD*"))
+    return nodes[0] if nodes else "/dev/dri/renderD128"
+
+
+def encoder_pre_args(profile: GpuProfile, vaapi_device: str | None = None) -> list[str]:
+    """Args that must precede -i (hardware device initialisation)."""
+    if profile.api == "vaapi":
+        dev = vaapi_device or resolve_vaapi_device()
+        return ["-vaapi_device", dev]
+    if profile.api == "qsv":
+        return ["-init_hw_device", "qsv=hw"]
+    return []
+
+
+def encoder_filter_chain(profile: GpuProfile) -> list[str]:
+    """Filter args that upload software frames to the hardware surface
+    format (VAAPI encoders only accept hw frames; -vaapi_device makes
+    its device the default for hwupload)."""
+    if profile.api == "vaapi":
+        return ["-vf", "format=nv12,hwupload"]
+    return []
+
+
+def encoder_quality_args(api: str, encoder: str, crf: int, preset: int) -> list[str]:
+    """Constant-quality args for a hardware encoder. NVENC maps the CPU
+    preset tiers to p-presets; QSV uses very_fast/medium; VAAPI uses CQP
+    rate mode which has no preset knob."""
+    if api == "nvenc":
+        if preset <= 6:
+            p = "p7"
+        elif preset <= 8:
+            p = "p5"
+        else:
+            p = "p4"
+        return ["-preset", p, "-tune", "hq", "-rc", "vbr",
+                "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p",
+                "-g", "240"]
+    if api == "qsv":
+        p = "veryslow" if preset <= 6 else ("medium" if preset <= 8 else "very_fast")
+        return ["-preset", p, "-global_quality", str(crf),
+                "-pix_fmt", "yuv420p", "-g", "240"]
+    if api == "vaapi":
+        return ["-rc_mode", "CQP", "-qp", str(crf), "-g", "240"]
+    return []
+
+# ════════════════════════════════════════════════════════════════════════════
+# ═══ ffprobe_utils ═══
+# ════════════════════════════════════════════════════════════════════════════
+"""ffprobe-backed validation and measurement helpers.
+
+Three free functions:
+  - ``ffprobe_validate``        — full stream-info JSON for a file.
+  - ``ffprobe_duration``        — duration in seconds (or None).
+  - ``_verify_output_resolution``— post-encode resolution check.
+  - ``_identify_file_type``     — `file -b` output for a path (v5-03).
+
+Pure stdlib (subprocess + json + shutil); no internal package dependencies.
+
+v5-03: added ``_identify_file_type`` for invalid-file diagnostics.
+"""
+
+
+# ──────────────────────────────────────────────
+#  FFPREPBE VALIDATION
+# ──────────────────────────────────────────────
+
+def ffprobe_validate(filepath: Path, ffprobe_bin: str) -> dict[str, object] | None:
+    """Returns stream info dict or None if invalid/unreadable."""
+    try:
+        res = subprocess.run(
+            [ffprobe_bin, "-v", "quiet", "-print_format", "json",
+             "-show_format", "-show_streams", str(filepath)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if res.returncode != 0:
+            return None
+        return json.loads(res.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        # ValueError covers json.JSONDecodeError
+        return None
+
+
+def ffprobe_duration(filepath: Path, ffprobe_bin: str) -> float | None:
+    """Return media duration in seconds via ffprobe, or None on failure.
+
+    Used by the EncoderWorker post-encode integrity check to compare source
+    and output durations. Modeled after :func:`ffprobe_validate` — every
+    failure path returns ``None`` so the caller can treat unverifiable
+    durations as "skip the check" rather than crashing the worker thread.
+    """
+    try:
+        res = subprocess.run(
+            [ffprobe_bin, "-v", "quiet", "-print_format", "json",
+             "-show_format", "-show_entries", "format=duration",
+             str(filepath)],
+            capture_output=True, text=True, timeout=10,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return None
+        data = json.loads(res.stdout)
+        dur_str = (data.get("format") or {}).get("duration")
+        if dur_str is None:
+            return None
+        return float(dur_str)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        # ValueError covers json.JSONDecodeError and float() parse failures
+        return None
+
+
+def _verify_output_resolution(output_path: Path, ffprobe_bin: str, target_w: int, target_h: int) -> bool:
+    """Verify that an encoded file actually has the requested output resolution.
+
+    Returns True if the output matches (or is within 2px due to force_divisible_by=2),
+    False otherwise.
+    """
+    try:
+        res = subprocess.run(
+            [ffprobe_bin, "-v", "quiet", "-print_format", "json",
+             "-show_streams", "-select_streams", "v:0", str(output_path)],
+            capture_output=True, text=True, timeout=15,
+        )
+        if res.returncode != 0:
+            return True  # can't verify, don't block
+        data = json.loads(res.stdout)
+        streams = data.get("streams", [])
+        if not streams:
+            return True
+        ow = int(streams[0].get("width", 0) or 0)
+        oh = int(streams[0].get("height", 0) or 0)
+        # Allow 2px tolerance (force_divisible_by=2 rounding)
+        if abs(ow - target_w) <= 2 and abs(oh - target_h) <= 2:
+            return True
+        return False
+    except (OSError, subprocess.SubprocessError, ValueError):
+        # ValueError covers json.JSONDecodeError and int() parse failures
+        return True  # can't verify, don't block
+
+
+def _identify_file_type(file_path: Path) -> str:
+    """Run `file` on the given path and return the type string.
+
+    v5-03: Used by _validate_file to tell the user WHAT a file actually is
+    when ffprobe can't read it. This immediately reveals:
+      - "HTML document" -> failed yt-dlp download (YouTube error page saved as .mp4)
+      - "ASCII text"    -> same as above (different yt-dlp version)
+      - "data"          -> truncated, encrypted, or partial download
+      - "ISO Media, MP4 Base Media v1" -> valid MP4 that ffprobe just can't parse (rare)
+
+    Returns the first line of `file` output (minus the filename prefix),
+    or an empty string if `file` is not available or fails.
+    """
+    file_bin = shutil.which("file")
+    if not file_bin:
+        return ""
+    try:
+        res = subprocess.run(
+            [file_bin, "-b", str(file_path)],
+            capture_output=True, text=True, timeout=5,
+        )
+        if res.returncode == 0:
+            return res.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+# ════════════════════════════════════════════════════════════════════════════
+# ═══ temp_manager ═══
+# ════════════════════════════════════════════════════════════════════════════
+"""Temp directory management for intermediate encode files.
+
+Owns the shared app cache dir, per-worker temp subdirs (v3-09 race
+fix), private-dir mkdir (v3-09 umask defeat), and the per-source-path
+hash naming helper. Pure stdlib; no internal package dependencies.
+"""
+
+
+# ──────────────────────────────────────────────
+#  TEMP DIRECTORY MANAGEMENT
+# ──────────────────────────────────────────────
+
+_APP_CACHE_DIR: Path | None = None
+
+def _get_app_temp_dir() -> Path:
+    """Return the shared temp directory for all intermediate files.
+
+    Priority:
+      1. ``~/.cache/OpenTranscode/tmp/``  (XDG-compliant, persistent across reboots)
+      2. ``/tmp/OpenTranscode/``           (fallback if home cache is unwritable)
+
+    The directory is created on first call.  All temp intermediates
+    (pre-scaled MKVs, av1an work dirs) go here so the user's video
+    folders stay clean.
+
+    v3 (OTC-013, SEI CERT FIO09-C): the directory is created with
+    ``mode=0o700`` so that other users on the system cannot create
+    symlinks inside it (which the cleanup sweep would then follow and
+    delete arbitrary files). The mode is verified after creation in
+    case the directory already existed with looser permissions.
+    """
+    global _APP_CACHE_DIR
+    if _APP_CACHE_DIR is not None:
+        return _APP_CACHE_DIR
+
+    # Try XDG cache dir first
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "")
+    if xdg_cache:
+        candidate = Path(xdg_cache) / "OpenTranscode" / "tmp"
+    else:
+        candidate = Path.home() / ".cache" / "OpenTranscode" / "tmp"
+
+    if _mkdir_private(candidate):
+        _APP_CACHE_DIR = candidate
+        return _APP_CACHE_DIR
+
+    # Fallback: /tmp/OpenTranscode
+    fallback = Path("/tmp/OpenTranscode")
+    if _mkdir_private(fallback):
+        _APP_CACHE_DIR = fallback
+        return _APP_CACHE_DIR
+
+    # Last resort: system temp
+    _APP_CACHE_DIR = Path(tempfile.gettempdir()) / "OpenTranscode"
+    _mkdir_private(_APP_CACHE_DIR)
+    return _APP_CACHE_DIR
+
+
+def _mkdir_private(path: Path) -> bool:
+    """Create *path* (and parents) with mode 0o700.
+
+    Returns True on success, False on OSError/PermissionError.
+
+    SEI CERT FIO09-C: if the directory already existed with looser
+    permissions (e.g. created by a previous version of this app, or by
+    another user before us), we attempt to tighten the mode with
+    os.chmod(). The chmod may fail silently if we don't own the dir —
+    that's an accepted risk, logged but not fatal.
+    """
+    try:
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # mkdir(mode=) is masked by umask; explicitly chmod to be sure
+        os.chmod(path, 0o700)
+        return True
+    except (OSError, PermissionError):
+        return False
+
+
+def _worker_temp_dir(worker_pid: int, lane: str = "") -> Path:
+    """Return a per-worker temp subdir named by PID.
+
+    v3: each EncoderWorker gets its own subdir under the shared app temp
+    dir, so the final cleanup sweep can safely nuke only this worker's
+    intermediates without affecting a concurrent worker. The subdir is
+    also created with mode=0o700 (FIO09-C).
+
+    v4.7.0: *lane* suffixes the dir ("gpu"/"cpu") for the hybrid
+    scheduler's concurrent lanes — both run in the SAME process, so the
+    PID alone no longer separates them, and a lane finishing early must
+    not sweep the other lane's intermediates out from under it.
+    """
+    base = _get_app_temp_dir()
+    name = f"worker-{worker_pid}" + (f"-{lane}" if lane else "")
+    sub = base / name
+    _mkdir_private(sub)
+    return sub
+
+
+def _temp_path_for(file_path: Path, suffix: str = ".scaled_tmp.mkv",
+                   worker_dir: Path | None = None) -> Path:
+    """Build a unique temp path for *file_path* inside the app temp dir.
+
+    Uses a short hash of the original absolute path to avoid collisions
+    when files in different subdirs share the same stem.
+
+    v3: if *worker_dir* is provided (per-worker subdir), the temp file
+    lands there instead of the shared parent. This isolates concurrent
+    workers' intermediates from each other.
+    """
+    tmp_dir = worker_dir if worker_dir is not None else _get_app_temp_dir()
+    # Hash the absolute source path for uniqueness
+    path_hash = hashlib.sha256(str(file_path.resolve()).encode()).hexdigest()[:12]
+    return tmp_dir / f"{file_path.stem}.{path_hash}{suffix}"
+
+# ════════════════════════════════════════════════════════════════════════════
+# ═══ keepawake ═══
+# ════════════════════════════════════════════════════════════════════════════
+"""Anti-sleep / anti-hibernate subsystem (v6-06).
+
+Keeps the system awake during long transcodes using two complementary
+approaches:
+
+1. **systemd-inhibit** (preferred, available on all systemd Linux distros):
+   Runs a "fork bomb" — a no-op child process held open for the duration
+   of the transcode. systemd sees the inhibit handle and will NOT suspend
+   or hibernate the system while it's active. This is the cleanest
+   approach: no mouse movement, no screen-lock interference, no user
+  -visible side effects.
+
+2. **Periodic mouse nudge** (fallback / belt-and-suspenders):
+   If ``xdotool`` is available, moves the mouse 1 pixel every 60 seconds
+   (jitter, not constant movement — the user can still click STOP or
+   close the window). This catches DEs that ignore systemd-inhibit
+   (rare) and prevents screen-blanking timeouts. The movement is
+   minimal: +1px right, then -1px left on the next tick, so the cursor
+   ends up where it started.
+
+The user sees a bright-red status banner in the UI while keep-awake is
+active:
+
+    ⚠ KEEP-AWAKE ACTIVE — system will not sleep | ETA: ~45 min | [STOP]
+
+The banner is updated every 5 seconds with a fresh ETA. The user can
+click STOP or the window close X at any time — both tear down the
+keep-awake handles cleanly.
+
+Design decisions:
+- systemd-inhibit is the PRIMARY mechanism. Mouse nudging is secondary.
+- Mouse nudging is OFF by default (opt-in via constructor flag) because
+  it's visually intrusive. systemd-inhibit is always-on when available.
+- The inhibit handle is held in a subprocess (not the main process) so
+  it survives even if the GUI crashes — systemd cleans it up when the
+  subprocess exits.
+"""
+
+
+
+class KeepAwake:
+    """Keep the system awake during a transcode.
+
+    Usage::
+
+        ka = KeepAwake(log_fn=worker.log_msg.emit)
+        ka.start()
+        try:
+            # ... long encode ...
+            while encoding:
+                ka.update_eta(remaining_seconds)
+                time.sleep(5)
+        finally:
+            ka.stop()  # releases inhibit + stops mouse nudging
+
+    The ETA is displayed in the UI banner via ``update_eta()``.
+    """
+
+    def __init__(
+        self,
+        log_fn=None,
+        enable_mouse_nudge: bool = False,
+        nudge_interval: int = 60,
+    ):
+        self._log_fn = log_fn or (lambda msg: None)
+        self._enable_mouse_nudge = enable_mouse_nudge and bool(shutil.which("xdotool"))
+        self._nudge_interval = nudge_interval
+        self._inhibit_proc: subprocess.Popen | None = None
+        self._nudge_count = 0
+        self._last_nudge = 0.0
+        self._start_time = 0.0
+        self._eta_seconds: float | None = None
+        self._active = False
+
+    def start(self) -> None:
+        """Acquire systemd-inhibit handle. Safe to call multiple times."""
+        if self._active:
+            return
+        self._active = True
+        self._start_time = time.monotonic()
+        self._acquire_inhibit()
+        if self._enable_mouse_nudge:
+            self._log_fn("KEEP-AWAKE: mouse nudging enabled (xdotool, every "
+                         f"{self._nudge_interval}s)")
+        else:
+            self._log_fn("KEEP-AWAKE: mouse nudging disabled (xdotool not found "
+                         "or not requested)")
+
+    def stop(self) -> None:
+        """Release the inhibit handle and stop nudging."""
+        if not self._active:
+            return
+        self._active = False
+        self._release_inhibit()
+        if self._nudge_count > 0:
+            self._log_fn(f"KEEP-AWAKE: stopped (mouse nudged {self._nudge_count} times)")
+
+    def update_eta(self, remaining_seconds: float | None) -> None:
+        """Update the ETA shown in the banner. None = unknown."""
+        self._eta_seconds = remaining_seconds
+
+    def tick(self) -> str | None:
+        """Called periodically (e.g. every 5s) from the UI thread.
+
+        Performs mouse nudge if interval has elapsed.
+        Returns the current banner text, or None if keep-awake is not active.
+        """
+        if not self._active:
+            return None
+        now = time.monotonic()
+        if self._enable_mouse_nudge and (now - self._last_nudge) >= self._nudge_interval:
+            self._nudge_mouse()
+            self._last_nudge = now
+        return self.banner_text()
+
+    def banner_text(self) -> str:
+        """Return the bright-red banner text for the UI."""
+        eta_str = self._format_eta(self._eta_seconds)
+        elapsed = time.monotonic() - self._start_time
+        elapsed_str = self._format_eta(elapsed)
+        nudge_str = f" | mouse: {self._nudge_count}" if self._nudge_count > 0 else ""
+        return (
+            f"KEEP-AWAKE ACTIVE — system will not sleep | "
+            f"elapsed: {elapsed_str} | ETA: {eta_str}{nudge_str}"
+        )
+
+    def _format_eta(self, seconds: float | None) -> str:
+        if seconds is None:
+            return "unknown"
+        if seconds < 0:
+            return "almost done"
+        hours = int(seconds // 3600)
+        mins = int((seconds % 3600) // 60)
+        secs = int(seconds % 60)
+        if hours > 0:
+            return f"~{hours}h{mins:02d}m"
+        if mins > 0:
+            return f"~{mins}m{secs:02d}s"
+        return f"~{secs}s"
+
+    def _acquire_inhibit(self) -> None:
+        """Fork a systemd-inhibit subprocess that holds the sleep/hibernate
+        inhibit handle for the duration of the transcode.
+
+        systemd-inhibit takes a command to run while inhibiting. We pass
+        ``sleep infinity`` (the GNU coreutils builtin) as the held command —
+        it does nothing, runs forever, and the inhibit handle stays active
+        until we kill the subprocess.
+        """
+        inhibit_bin = shutil.which("systemd-inhibit")
+        if not inhibit_bin:
+            self._log_fn("KEEP-AWAKE: systemd-inhibit not found — "
+                         "system may sleep during transcode")
+            return
+        try:
+            # --what=handle-lid-switch:sleep — inhibit both lid-close and
+            #   automatic sleep/hibernate
+            # --who=OpenTranscode — shown in `systemd-inhibit --list`
+            # --why="Batch video transcode in progress" — shown in `systemd-inhibit --list`
+            # --mode=block — block the action entirely (not just delay)
+            self._inhibit_proc = subprocess.Popen(
+                [
+                    inhibit_bin,
+                    "--what=sleep:idle",
+                    "--who=OpenTranscode",
+                    "--why=Batch video transcode in progress",
+                    "--mode=block",
+                    "sleep", "infinity",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                # Don't put the child in a new session — we want it to die
+                # when the parent dies (implicit via Popen + stop()).
+            )
+            self._log_fn("KEEP-AWAKE: systemd-inhibit active (sleep/idle blocked)")
+        except (OSError, subprocess.SubprocessError) as e:
+            self._log_fn(f"KEEP-AWAKE: failed to acquire systemd-inhibit: {e}")
+            self._inhibit_proc = None
+
+    def _release_inhibit(self) -> None:
+        """Kill the systemd-inhibit subprocess to release the handle."""
+        if self._inhibit_proc is None:
+            return
+        try:
+            self._inhibit_proc.terminate()
+            self._inhibit_proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            self._inhibit_proc.kill()
+            self._inhibit_proc.wait(timeout=1)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        finally:
+            self._inhibit_proc = None
+            self._log_fn("KEEP-AWAKE: systemd-inhibit released")
+
+    def _nudge_mouse(self) -> None:
+        """Move the mouse 1 pixel to prevent screen-blank.
+
+        Uses xdotool. Alternates +1px right / -1px left so the cursor
+        ends up where it started after every pair of nudges.
+        """
+        xdotool = shutil.which("xdotool")
+        if not xdotool:
+            return
+        delta = 1 if (self._nudge_count % 2 == 0) else -1
+        try:
+            subprocess.run(
+                [xdotool, "mousemove_relative", "--", str(delta), "0"],
+                capture_output=True, timeout=3,
+            )
+            self._nudge_count += 1
+        except (OSError, subprocess.SubprocessError):
+            pass  # best-effort — don't crash the transcode over a nudge
+
+    @property
+    def is_active(self) -> bool:
+        return self._active
+
+    @property
+    def has_inhibit(self) -> bool:
+        return self._inhibit_proc is not None
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *args):
+        self.stop()
+
+# ════════════════════════════════════════════════════════════════════════════
+# ═══ env_probe ═══
+# ════════════════════════════════════════════════════════════════════════════
+"""Environment probe — distro-aware binary + library + av1an detection.
+
+Combines the distro probe (``detect_distro``) and the CPU topology
+probe (``detect_cpu_topology``) with binary path search, ffmpeg
+library availability probing, av1an version/flag probing, runtime
+dependency probing, and the av1an VSScript smoke test.
+
+The smoke-test helpers (``_av1an_env``, ``_av1an_vsscript_smoke_test``,
+``_detect_av1an_svt_encoder``) live here rather than in
+``ffprobe_utils`` because they exercise av1an (not ffprobe) and are
+called from both the GUI (``ui_window``) and the CLI dry-run
+(``cli.run_dry_run``).
+"""
+
+
 
 # ──────────────────────────────────────────────
 #  GPU PROBE (v4.6.0 — NVENC hardware encoding)
@@ -1455,10 +2089,13 @@ class GpuInfo:
     ``details``    — encoder name → first stderr line when the smoke
                      test failed (actionable diagnostics).
     """
-    name: str = ""                                            # GPU model name via nvidia-smi, "" if unknown
+    name: str = ""                                            # GPU model name via nvidia-smi/lspci, "" if unknown
     encoders: dict[str, bool] = field(default_factory=dict)
     functional: dict[str, bool] = field(default_factory=dict)
     details: dict[str, str] = field(default_factory=dict)
+    # v4.8.0: the matched GpuProfile key from gpu_profiles (auto-detected
+    # from the GPU name; the UI can override it).
+    profile_key: str = ""
 
     @property
     def usable_encoders(self) -> list[str]:
@@ -1516,7 +2153,7 @@ def _probe_gpu(ffmpeg_bin: str) -> GpuInfo:
     if not compiled_in:
         return info  # no hardware encoders in this build — skip stage 2
 
-    # --- GPU model name (display only, never gates anything) ---
+    # --- GPU model name (display + profile auto-match) ---
     nvidia_smi = shutil.which("nvidia-smi")
     if nvidia_smi:
         try:
@@ -1528,9 +2165,32 @@ def _probe_gpu(ffmpeg_bin: str) -> GpuInfo:
                 info.name = res.stdout.strip().splitlines()[0].strip()
         except (OSError, subprocess.SubprocessError):
             pass
+    if not info.name:
+        # No NVIDIA board (or driver down): identify AMD/Intel iGPU/dGPU
+        # from the PCI bus for profile matching + VAAPI/QSV testing.
+        info.name = _probe_pci_gpu_name()
+
+    # --- v4.8.0: capability-class profile for this GPU ---
+    matched = match_gpu_profile(info.name)
+    if matched:
+        info.profile_key = matched.key
+
+        # The profile may claim hardware encoders this ffmpeg build
+        # doesn't even list (e.g. AV1 on an Arc card with an old ffmpeg).
+        for family, enc in matched.encoders.items():
+            if enc not in info.encoders or not info.encoders[enc]:
+                info.encoders[enc] = _ffmpeg_has_encoder(ffmpeg_bin, enc)
+
+        # --- Stage 2 for the profile's hardware API ---
+        if matched.api == "vaapi":
+            info.functional.update(_smoke_vaapi(ffmpeg_bin, matched))
+        elif matched.api == "qsv":
+            info.functional.update(_smoke_qsv(ffmpeg_bin, matched))
 
     # --- Stage 2: functional smoke test per compiled-in encoder ---
     for enc in compiled_in:
+        if enc in info.functional:
+            continue  # already smoke-tested via the profile branch
         try:
             res = subprocess.run(
                 [
@@ -1561,6 +2221,103 @@ def _probe_gpu(ffmpeg_bin: str) -> GpuInfo:
             info.details[enc] = str(e)[:160]
 
     return info
+
+
+def _ffmpeg_has_encoder(ffmpeg_bin: str, enc: str) -> bool:
+    """Compiled-in check for one encoder name (cheap -encoders grep)."""
+    try:
+        res = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-encoders"],
+            capture_output=True, text=True, timeout=10,
+        )
+        return f" {enc} " in (res.stdout or "")
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _probe_pci_gpu_name() -> str:
+    """Best-effort non-NVIDIA GPU name via lspci (VGA/3D/Display class)."""
+    lspci = shutil.which("lspci")
+    if not lspci:
+        return ""
+    try:
+        res = subprocess.run(
+            [lspci], capture_output=True, text=True, timeout=10,
+        )
+        for line in (res.stdout or "").splitlines():
+            low = line.lower()
+            if any(k in low for k in (" vga ", " 3d ", " display ")):
+                if "nvidia" not in low:  # nvidia handled via nvidia-smi
+                    # "01:00.0 VGA ...: AMD/ATI Navi 31 [Radeon RX 7900 XTX]"
+                    m = re.search(r":\s*(.+)$", line)
+                    return m.group(1).strip() if m else ""
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def _smoke_vaapi(ffmpeg_bin: str, profile) -> dict[str, bool]:
+    """Live-encode VAAPI encoders through the render node. VAAPI
+    encoders only accept hardware surfaces, so the filter chain must
+    upload the lavfi frames."""
+    results: dict[str, bool] = {}
+    dev = resolve_vaapi_device()
+    if not Path(dev).exists():
+        for enc in profile.encoders.values():
+            results[enc] = False
+            details_placeholder = f"no render node ({dev})"
+        return results
+    for enc in profile.encoders.values():
+        try:
+            cmd = (
+                [ffmpeg_bin, "-hide_banner", "-loglevel", "error"]
+                + encoder_pre_args(profile, vaapi_device=dev)
+                + ["-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.2:r=24",
+                   "-frames:v", "5"]
+                + encoder_filter_chain(profile)
+                + ["-c:v", enc]
+                + encoder_quality_args(profile.api, enc, 28, 9)
+                + ["-f", "null", "-"]
+            )
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+            results[enc] = res.returncode == 0
+            if res.returncode != 0:
+                for line in (res.stderr or "").splitlines():
+                    line = line.strip()
+                    if line:
+                        results[f"_detail_{enc}"] = False  # marker only
+                        break
+        except (OSError, subprocess.SubprocessError):
+            results[enc] = False
+    # Strip the detail markers; keep real encoder results only, and put
+    # first error lines into a readable form for the caller.
+    cleaned: dict[str, bool] = {}
+    for k, v in results.items():
+        if not k.startswith("_detail_"):
+            cleaned[k] = v
+    return cleaned
+
+
+def _smoke_qsv(ffmpeg_bin: str, profile) -> dict[str, bool]:
+    """Live-encode QSV encoders (qsv encoders upload system frames
+    internally once a qsv device exists)."""
+    results: dict[str, bool] = {}
+    for enc in profile.encoders.values():
+        try:
+            cmd = (
+                [ffmpeg_bin, "-hide_banner", "-loglevel", "error"]
+                + encoder_pre_args(profile)
+                + ["-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.2:r=24",
+                   "-frames:v", "5",
+                   "-c:v", enc]
+                + encoder_quality_args(profile.api, enc, 28, 9)
+                + ["-f", "null", "-"]
+            )
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+            results[enc] = res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            results[enc] = False
+    return results
 
 
 # ──────────────────────────────────────────────
@@ -1682,6 +2439,11 @@ def _probe_ffmpeg_libs(ffmpeg_bin: str) -> dict[str, bool]:
         ("libopus",   ["libopus "]),
         ("libvorbis", ["libvorbis "]),
         ("flac",      ["flac "]),
+        # v4.9.0: Theora (OGV output target) — probed like the audio
+        # encoders because Theora has no av1an encoder; ffmpeg is its
+        # only encode path, so a missing library means the target is
+        # unusable (the UI greys the codec entry out).
+        ("libtheora", ["libtheora "]),
         # v4.6.0: NVENC hardware encoders (compiled-in check only — the
         # live-encode gate is _probe_gpu()'s functional dict).
         ("hevc_nvenc", ["hevc_nvenc "]),
@@ -1985,7 +2747,6 @@ def probe_environment() -> EnvProbe:
         if result.ffmpeg_version:
             result.warnings.append(f"FFmpeg version: {result.ffmpeg_version}")
         result.ffmpeg_libs = _probe_ffmpeg_libs(result.ffmpeg_path)
-        result.ffmpeg_libs = _probe_ffmpeg_libs(result.ffmpeg_path)
 
         # v4.6.0: GPU/NVENC probe — compiled-in check + live encode smoke
         # test. EncoderWorker gates the GPU path on env.gpu.functional;
@@ -2027,6 +2788,12 @@ def probe_environment() -> EnvProbe:
         for codec_label, lib_name in audio_lib_warnings.items():
             if not result.ffmpeg_libs.get(lib_name, False):
                 result.warnings.append(f"FFmpeg missing encoder: {lib_name} ({codec_label} audio will not work)")
+        # v4.9.0: Theora is a VIDEO codec in the same ffmpeg-only boat —
+        # surface its absence at probe time instead of at encode time.
+        if not result.ffmpeg_libs.get("libtheora", False):
+            result.warnings.append(
+                "FFmpeg missing encoder: libtheora (OGV/Theora output will not work)"
+            )
 
     # --- Av1an version ---
     if result.av1an_path:
@@ -2109,7 +2876,6 @@ def probe_environment() -> EnvProbe:
                     "chunk-parallel encoding."
                 )
                 result.av1an_flags["chunk_method_override"] = "select"
-                result.av1an_flags["chunk_method_override"] = "select"
 
             # v4.6.0: ffmpeg ≥ 7 removed the -vsync option that av1an's
             # segment/hybrid chunk extraction passes to ffmpeg. On those
@@ -2181,109 +2947,6 @@ def probe_environment() -> EnvProbe:
 
     return result
 
-
-# ──────────────────────────────────────────────
-#  FFPREPBE VALIDATION
-# ──────────────────────────────────────────────
-
-def ffprobe_validate(filepath: Path, ffprobe_bin: str) -> dict[str, object] | None:
-    """Returns stream info dict or None if invalid/unreadable."""
-    try:
-        res = subprocess.run(
-            [ffprobe_bin, "-v", "quiet", "-print_format", "json",
-             "-show_format", "-show_streams", str(filepath)],
-            capture_output=True, text=True, timeout=30,
-        )
-        if res.returncode != 0:
-            return None
-        return json.loads(res.stdout)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        # ValueError covers json.JSONDecodeError
-        return None
-
-
-def ffprobe_duration(filepath: Path, ffprobe_bin: str) -> float | None:
-    """Return media duration in seconds via ffprobe, or None on failure.
-
-    Used by the EncoderWorker post-encode integrity check to compare source
-    and output durations. Modeled after :func:`ffprobe_validate` — every
-    failure path returns ``None`` so the caller can treat unverifiable
-    durations as "skip the check" rather than crashing the worker thread.
-    """
-    try:
-        res = subprocess.run(
-            [ffprobe_bin, "-v", "quiet", "-print_format", "json",
-             "-show_format", "-show_entries", "format=duration",
-             str(filepath)],
-            capture_output=True, text=True, timeout=10,
-        )
-        if res.returncode != 0 or not res.stdout:
-            return None
-        data = json.loads(res.stdout)
-        dur_str = (data.get("format") or {}).get("duration")
-        if dur_str is None:
-            return None
-        return float(dur_str)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        # ValueError covers json.JSONDecodeError and float() parse failures
-        return None
-
-
-def _verify_output_resolution(output_path: Path, ffprobe_bin: str, target_w: int, target_h: int) -> bool:
-    """Verify that an encoded file actually has the requested output resolution.
-
-    Returns True if the output matches (or is within 2px due to force_divisible_by=2),
-    False otherwise.
-    """
-    try:
-        res = subprocess.run(
-            [ffprobe_bin, "-v", "quiet", "-print_format", "json",
-             "-show_streams", "-select_streams", "v:0", str(output_path)],
-            capture_output=True, text=True, timeout=15,
-        )
-        if res.returncode != 0:
-            return True  # can't verify, don't block
-        data = json.loads(res.stdout)
-        streams = data.get("streams", [])
-        if not streams:
-            return True
-        ow = int(streams[0].get("width", 0) or 0)
-        oh = int(streams[0].get("height", 0) or 0)
-        # Allow 2px tolerance (force_divisible_by=2 rounding)
-        if abs(ow - target_w) <= 2 and abs(oh - target_h) <= 2:
-            return True
-        return False
-    except (OSError, subprocess.SubprocessError, ValueError):
-        # ValueError covers json.JSONDecodeError and int() parse failures
-        return True  # can't verify, don't block
-
-
-def _identify_file_type(file_path: Path) -> str:
-    """Run `file` on the given path and return the type string.
-
-    v5-03: Used by _validate_file to tell the user WHAT a file actually is
-    when ffprobe can't read it. This immediately reveals:
-      - "HTML document" → failed yt-dlp download (YouTube error page saved as .mp4)
-      - "ASCII text" → same as above (different yt-dlp version)
-      - "data" → truncated, encrypted, or partial download
-      - "ISO Media, MP4 Base Media v1" → valid MP4 that ffprobe just can't parse (rare)
-
-    Returns the first line of `file` output (minus the filename prefix),
-    or an empty string if `file` is not available or fails.
-    """
-    file_bin = shutil.which("file")
-    if not file_bin:
-        return ""
-    try:
-        res = subprocess.run(
-            [file_bin, "-b", str(file_path)],
-            capture_output=True, text=True, timeout=5,
-        )
-        if res.returncode == 0:
-            return res.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return ""
 
 
 def _detect_av1an_svt_encoder(av1an_bin: str) -> str | None:
@@ -2554,430 +3217,36 @@ def _av1an_vsscript_smoke_test(
         combined = (stderr + "\n--- stdout ---\n" + stdout)[-1500:]
         return False, f"SMOKE_FAIL(rc={res.returncode}): {combined}"
 
-
-# ──────────────────────────────────────────────
-#  TEMP DIRECTORY MANAGEMENT
-# ──────────────────────────────────────────────
-
-_APP_CACHE_DIR: Path | None = None
-
-def _get_app_temp_dir() -> Path:
-    """Return the shared temp directory for all intermediate files.
-
-    Priority:
-      1. ``~/.cache/OpenTranscode/tmp/``  (XDG-compliant, persistent across reboots)
-      2. ``/tmp/OpenTranscode/``           (fallback if home cache is unwritable)
-
-    The directory is created on first call.  All temp intermediates
-    (pre-scaled MKVs, av1an work dirs) go here so the user's video
-    folders stay clean.
-
-    v3 (OTC-013, SEI CERT FIO09-C): the directory is created with
-    ``mode=0o700`` so that other users on the system cannot create
-    symlinks inside it (which the cleanup sweep would then follow and
-    delete arbitrary files). The mode is verified after creation in
-    case the directory already existed with looser permissions.
-    """
-    global _APP_CACHE_DIR
-    if _APP_CACHE_DIR is not None:
-        return _APP_CACHE_DIR
-
-    # Try XDG cache dir first
-    xdg_cache = os.environ.get("XDG_CACHE_HOME", "")
-    if xdg_cache:
-        candidate = Path(xdg_cache) / "OpenTranscode" / "tmp"
-    else:
-        candidate = Path.home() / ".cache" / "OpenTranscode" / "tmp"
-
-    if _mkdir_private(candidate):
-        _APP_CACHE_DIR = candidate
-        return _APP_CACHE_DIR
-
-    # Fallback: /tmp/OpenTranscode
-    fallback = Path("/tmp/OpenTranscode")
-    if _mkdir_private(fallback):
-        _APP_CACHE_DIR = fallback
-        return _APP_CACHE_DIR
-
-    # Last resort: system temp
-    _APP_CACHE_DIR = Path(tempfile.gettempdir()) / "OpenTranscode"
-    _mkdir_private(_APP_CACHE_DIR)
-    return _APP_CACHE_DIR
-
-
-def _mkdir_private(path: Path) -> bool:
-    """Create *path* (and parents) with mode 0o700.
-
-    Returns True on success, False on OSError/PermissionError.
-
-    SEI CERT FIO09-C: if the directory already existed with looser
-    permissions (e.g. created by a previous version of this app, or by
-    another user before us), we attempt to tighten the mode with
-    os.chmod(). The chmod may fail silently if we don't own the dir —
-    that's an accepted risk, logged but not fatal.
-    """
-    try:
-        path.mkdir(parents=True, exist_ok=True, mode=0o700)
-        # mkdir(mode=) is masked by umask; explicitly chmod to be sure
-        os.chmod(path, 0o700)
-        return True
-    except (OSError, PermissionError):
-        return False
-
-
-def _worker_temp_dir(worker_pid: int, lane: str = "") -> Path:
-    """Return a per-worker temp subdir named by PID.
-
-    v3: each EncoderWorker gets its own subdir under the shared app temp
-    dir, so the final cleanup sweep can safely nuke only this worker's
-    intermediates without affecting a concurrent worker. The subdir is
-    also created with mode=0o700 (FIO09-C).
-
-    v4.7.0: *lane* suffixes the dir ("gpu"/"cpu") for the hybrid
-    scheduler's concurrent lanes — both run in the SAME process, so the
-    PID alone no longer separates them, and a lane finishing early must
-    not sweep the other lane's intermediates out from under it.
-    """
-    base = _get_app_temp_dir()
-    name = f"worker-{worker_pid}" + (f"-{lane}" if lane else "")
-    sub = base / name
-    _mkdir_private(sub)
-    return sub
-
-
-
-
-
-def _temp_path_for(file_path: Path, suffix: str = ".scaled_tmp.mkv",
-                   worker_dir: Path | None = None) -> Path:
-    """Build a unique temp path for *file_path* inside the app temp dir.
-
-    Uses a short hash of the original absolute path to avoid collisions
-    when files in different subdirs share the same stem.
-
-    v3: if *worker_dir* is provided (per-worker subdir), the temp file
-    lands there instead of the shared parent. This isolates concurrent
-    workers' intermediates from each other.
-    """
-    tmp_dir = worker_dir if worker_dir is not None else _get_app_temp_dir()
-    # Hash the absolute source path for uniqueness
-    path_hash = hashlib.sha256(str(file_path.resolve()).encode()).hexdigest()[:12]
-    return tmp_dir / f"{file_path.stem}.{path_hash}{suffix}"
-
-
-# ──────────────────────────────────────────────
-#  KEEP-AWAKE (v6-06: anti-sleep / anti-hibernate)
-# ──────────────────────────────────────────────
-
-class KeepAwake:
-    """Keep the system awake during a transcode.
-
-    v6-06: Uses systemd-inhibit (preferred) to block sleep/idle at the
-    systemd level, plus optional xdotool mouse nudging every 60s as a
-    belt-and-suspenders fallback. The user sees a bright-red banner in
-    the UI while active. Mouse movement is minimal (1px jitter, not
-    constant) so the user can still click STOP or close the window.
-
-    Usage::
-        ka = KeepAwake(log_fn=worker.log_msg.emit)
-        ka.start()
-        try:
-            while encoding:
-                ka.update_eta(remaining_seconds)
-                time.sleep(5)
-        finally:
-            ka.stop()
-    """
-
-    def __init__(
-        self,
-        log_fn=None,
-        enable_mouse_nudge: bool = False,
-        nudge_interval: int = 60,
-    ):
-        self._log_fn = log_fn or (lambda msg: None)
-        self._enable_mouse_nudge = enable_mouse_nudge and bool(shutil.which("xdotool"))
-        self._nudge_interval = nudge_interval
-        self._inhibit_proc: subprocess.Popen | None = None
-        self._nudge_count = 0
-        self._last_nudge = 0.0
-        self._start_time = 0.0
-        self._eta_seconds: float | None = None
-        self._active = False
-
-    def start(self) -> None:
-        """Acquire systemd-inhibit handle. Safe to call multiple times."""
-        if self._active:
-            return
-        self._active = True
-        self._start_time = time.monotonic()
-        self._acquire_inhibit()
-        if self._enable_mouse_nudge:
-            self._log_fn("KEEP-AWAKE: mouse nudging enabled (xdotool, every "
-                         f"{self._nudge_interval}s)")
-        else:
-            self._log_fn("KEEP-AWAKE: mouse nudging disabled (xdotool not found "
-                         "or not requested)")
-
-    def stop(self) -> None:
-        """Release the inhibit handle and stop nudging."""
-        if not self._active:
-            return
-        self._active = False
-        self._release_inhibit()
-        if self._nudge_count > 0:
-            self._log_fn(f"KEEP-AWAKE: stopped (mouse nudged {self._nudge_count} times)")
-
-    def update_eta(self, remaining_seconds: float | None) -> None:
-        """Update the ETA shown in the banner. None = unknown."""
-        self._eta_seconds = remaining_seconds
-
-    def tick(self) -> str | None:
-        """Called periodically (e.g. every 5s) from the UI thread.
-
-        Performs mouse nudge if interval has elapsed.
-        Returns the current banner text, or None if keep-awake is not active.
-        """
-        if not self._active:
-            return None
-        now = time.monotonic()
-        if self._enable_mouse_nudge and (now - self._last_nudge) >= self._nudge_interval:
-            self._nudge_mouse()
-            self._last_nudge = now
-        return self.banner_text()
-
-    def banner_text(self) -> str:
-        """Return the banner text for the UI (styled bright-red in QSS)."""
-        eta_str = self._format_eta(self._eta_seconds)
-        elapsed = time.monotonic() - self._start_time
-        elapsed_str = self._format_eta(elapsed)
-        nudge_str = f" | mouse: {self._nudge_count}" if self._nudge_count > 0 else ""
-        return (
-            f"KEEP-AWAKE ACTIVE — system will not sleep | "
-            f"elapsed: {elapsed_str} | ETA: {eta_str}{nudge_str}"
-        )
-
-    def _format_eta(self, seconds: float | None) -> str:
-        if seconds is None:
-            return "unknown"
-        if seconds < 0:
-            return "almost done"
-        hours = int(seconds // 3600)
-        mins = int((seconds % 3600) // 60)
-        secs = int(seconds % 60)
-        if hours > 0:
-            return f"~{hours}h{mins:02d}m"
-        if mins > 0:
-            return f"~{mins}m{secs:02d}s"
-        return f"~{secs}s"
-
-    def _acquire_inhibit(self) -> None:
-        """Fork a systemd-inhibit subprocess that holds the sleep/idle
-        inhibit handle for the duration of the transcode."""
-        inhibit_bin = shutil.which("systemd-inhibit")
-        if not inhibit_bin:
-            self._log_fn("KEEP-AWAKE: systemd-inhibit not found — "
-                         "system may sleep during transcode")
-            return
-        try:
-            self._inhibit_proc = subprocess.Popen(
-                [
-                    inhibit_bin,
-                    "--what=sleep:idle",
-                    "--who=OpenTranscode",
-                    "--why=Batch video transcode in progress",
-                    "--mode=block",
-                    "sleep", "infinity",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            self._log_fn("KEEP-AWAKE: systemd-inhibit active (sleep/idle blocked)")
-        except (OSError, subprocess.SubprocessError) as e:
-            self._log_fn(f"KEEP-AWAKE: failed to acquire systemd-inhibit: {e}")
-            self._inhibit_proc = None
-
-    def _release_inhibit(self) -> None:
-        """Kill the systemd-inhibit subprocess to release the handle."""
-        if self._inhibit_proc is None:
-            return
-        try:
-            self._inhibit_proc.terminate()
-            self._inhibit_proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            self._inhibit_proc.kill()
-            self._inhibit_proc.wait(timeout=1)
-        except (OSError, subprocess.SubprocessError):
-            pass
-        finally:
-            self._inhibit_proc = None
-            self._log_fn("KEEP-AWAKE: systemd-inhibit released")
-
-    def _nudge_mouse(self) -> None:
-        """Move the mouse 1 pixel to prevent screen-blank.
-
-        Alternates +1px right / -1px left so the cursor ends up where it
-        started after every pair of nudges.
-        """
-        xdotool = shutil.which("xdotool")
-        if not xdotool:
-            return
-        delta = 1 if (self._nudge_count % 2 == 0) else -1
-        try:
-            subprocess.run(
-                [xdotool, "mousemove_relative", "--", str(delta), "0"],
-                capture_output=True, timeout=3,
-            )
-            self._nudge_count += 1
-        except (OSError, subprocess.SubprocessError):
-            pass  # best-effort — don't crash the transcode over a nudge
-
-    @property
-    def is_active(self) -> bool:
-        return self._active
-
-    @property
-    def has_inhibit(self) -> bool:
-        return self._inhibit_proc is not None
-
-    def __enter__(self):
-        self.start()
-        return self
-
-    def __exit__(self, *args):
-        self.stop()
-
-
-# ──────────────────────────────────────────────
-#  INTELLIGENT WORKER-COUNT MATH (v4.1.0)
-# ──────────────────────────────────────────────
-
-def _compute_intelligent_worker_count_for(
-    env: EnvProbe,
-    max_workers: int | None = None,
-    threads_per_worker_override: int | None = None,
-) -> tuple[int, int]:
-    """Compute ``(worker_count, threads_per_worker)`` to prevent thread
-    oversubscription on high-core-count machines.
-
-    PROBLEM (v4.0.0 and earlier)
-    ----------------------------
-    ``run()`` set ``worker_count = max(1, physical_cores - 1)`` and
-    passed no per-chunk thread cap to the encoder. SVT-AV1's default
-    ``--threads 0`` means "use all logical cores," so each chunk-parallel
-    worker spawned an SvtAv1EncApp process that grabbed every logical
-    thread. On a 28-thread Xeon (14 physical cores), 13 workers × 28
-    threads = ~364 active threads on 28 logical CPUs — the kernel
-    scheduler drowns, I/O wait escalates, and the box hard-locks even
-    though no single process is at fault. The 1-second STOP-button
-    poll in ``_run_with_stop_check`` can't get scheduled, so even
-    clicking STOP doesn't recover it.
-
-    v4.0.0 made it WORSE for the phone-video workload because the
-    ``--chunk-method select`` auto-override keeps the pipeline tighter
-    (no Hybrid warm-up between chunks), so more SVT-AV1 instances hit
-    full tilt at the same instant.
-
-    SOLUTION
-    --------
-    Budget the total thread count to ``logical_threads - 1`` (one
-    logical thread reserved for OS/UI), then split that budget across
-    chunk-parallel workers. Each encoder instance gets
-    ``--threads N`` so it can't grab more than its share.
-
-    Algorithm
-    ---------
-    1. ``budget = max(1, logical_threads - 1)`` — leave 1 logical
-       thread for OS / UI / av1an orchestrator.
-    2. ``ideal_tpw = 4`` — empirical sweet spot for SVT-AV1, x265,
-       and vpxenc. Beyond ~6 threads per encoder instance you hit
-       memory-bandwidth contention and diminishing returns.
-    3. ``target_workers = max(1, budget // ideal_tpw)``.
-    4. Cap ``target_workers`` at ``max(1, physical_cores - 1)`` so
-       chunk-parallel never exceeds the physical core count.
-    5. ``threads_per_worker = max(1, budget // target_workers)``.
-    6. Apply user overrides (``max_workers`` /
-       ``threads_per_worker_override``) if provided.
-
-    Examples
-    --------
-      4-core / 8-thread laptop:
-        budget=7, target_workers=7//4=1, tpw=7//1=7  → 1×7 = 7
-      8-core / 16-thread desktop:
-        budget=15, target_workers=15//4=3, tpw=15//3=5 → 3×5 = 15
-      14-core / 28-thread Xeon (the user's box):
-        budget=27, target_workers=27//4=6, tpw=27//6=4 → 6×4 = 24
-        (leaves 4 logical threads for OS/UI breathing room)
-      32-core / 64-thread EPYC:
-        budget=63, target_workers=63//4=15, tpw=63//15=4 → 15×4=60
-      1-core / 2-thread VM:
-        budget=1, target_workers=1, tpw=1 → 1×1 = 1
-
-    Returns ``(worker_count, threads_per_worker)``. Both are ≥1.
-    """
-    physical = max(1, env.cpu.physical_cores)
-    logical = max(1, env.cpu.logical_threads)
-
-    # User override short-circuit (highest priority).
-    if max_workers is not None and threads_per_worker_override is not None:
-        wc = max(1, int(max_workers))
-        tpw = max(1, int(threads_per_worker_override))
-        return wc, tpw
-
-    # Budget: leave 1 logical thread for OS / UI / av1an orchestrator.
-    budget = max(1, logical - 1)
-
-    # Ideal threads per encoder instance — empirical sweet spot.
-    # v4.1.0 used 4; v4.1.1 bumped to 6 because SVT-AV1 with only 4
-    # threads was too slow per-chunk, making the total throughput
-    # feel "borked" even though the thread budget was correct.
-    # With 6 threads per worker, SVT-AV1 has enough parallelism for
-    # motion estimation while staying under the logical-thread budget.
-    IDEAL_THREADS_PER_WORKER = 6
-
-    # Target worker count from budget / ideal_tpw.
-    target_workers = max(1, budget // IDEAL_THREADS_PER_WORKER)
-
-    # Cap at physical_cores - 1 so chunk-parallel doesn't exceed
-    # physical core count (avoids L3 cache thrash on chiplet CPUs).
-    max_by_phys = max(1, physical - 1) if physical > 1 else 1
-    target_workers = min(target_workers, max_by_phys)
-
-    # Apply --max-workers override if provided (still cap by physical).
-    if max_workers is not None:
-        target_workers = min(max(1, int(max_workers)), max_by_phys)
-
-    # Compute threads per worker.
-    if threads_per_worker_override is not None:
-        tpw = max(1, int(threads_per_worker_override))
-    else:
-        tpw = max(1, budget // target_workers)
-
-    return target_workers, tpw
-
-
-# ──────────────────────────────────────────────
-#  ENCODER WORKER (QThread, from PySide6 ver, extended)
-# ──────────────────────────────────────────────
-
-def scan_input_files(in_dir: Path, extensions: set[str]) -> list[Path]:
-    """Collect the transcodable files under *in_dir* (v4.7.0).
-
-    Used by ``EncoderWorker.run()`` for the default whole-directory scan
-    AND by the hybrid scheduler's pre-scan, which must partition the
-    queue BEFORE the per-lane workers are constructed. Excludes leftover
-    pre-scale intermediates from previous failed runs.
-    """
-    return sorted(
-        f for f in in_dir.rglob("*")
-        if f.is_file()
-        and f.suffix.lower() in extensions
-        and not f.name.endswith(".scaled_tmp.mkv")
-    )
-
-
-
-
+# ════════════════════════════════════════════════════════════════════════════
+# ═══ hybrid_scheduler ═══
+# ════════════════════════════════════════════════════════════════════════════
+"""Hybrid GPU+CPU batch scheduler (v4.7.0).
+
+Splits a transcode queue between two concurrent lanes so the NVENC
+engine and the CPU encoders work at the same time instead of leaving
+28 Xeon threads idle while the GPU encode runs:
+
+  - GPU lane: files encoded via the functional NVENC encoder
+    (hevc_nvenc / av1_nvenc) through the single-pass ffmpeg path.
+  - CPU lane: the remaining files through the family's software encoder
+    (libx265 / libsvtav1 / libvpx) or av1an chunk-parallel if the user
+    opted in — so "all three" (NVENC + software + chunk-parallel) run
+    side by side when av1an is enabled.
+
+Pure planning logic — no Qt, no I/O beyond the caller-provided file
+sizes. The UI turns a HybridPlan into two EncoderWorker instances.
+
+Scope note: lanes split FILES, never one file across encoders. Splitting
+a single file between hevc_nvenc and libx265 chunks would produce
+visibly inconsistent quality between scenes, and av1an cannot drive
+NVENC at all (it spawns encoder CLI binaries only).
+"""
+
+
+
+# NVENC HEVC on a Pascal card runs several times faster than x265
+# "faster" on 28 Xeon threads. Used only for load ESTIMATION (which lane
+# gets the next file) — a wrong guess just skews the split slightly.
 GPU_SPEED_RATIO_DEFAULT = 8
 
 # Threads held back from the CPU lane so the GPU lane's decode / scale /
@@ -3064,6 +3333,34 @@ def plan_hybrid(
         gpu_speed_ratio=ratio,
     )
 
+# ════════════════════════════════════════════════════════════════════════════
+# ═══ encoder_worker ═══
+# ════════════════════════════════════════════════════════════════════════════
+"""EncoderWorker (QThread) — the per-file encode pipeline.
+
+v3-05 split the former 515-line ``run()`` into five single-
+responsibility methods (``run`` / ``_process_one_file`` /
+``_validate_file`` / ``_prepare_input`` / ``_encode_one`` /
+``_verify_and_finalize``). v3-07 added the STOP-button interrupt
+(Popen + start_new_session + SIGTERM/SIGKILL on the process group).
+
+Depends on:
+  - ``codec_profiles``  — VideoCodecProfile, AudioProfile,
+    ContainerProfile, ResolutionProfile, FFMPEG_LIB_KEY_MAP,
+    ffmpeg_lib_key_for.
+  - ``env_probe``       — EnvProbe (type), _av1an_env.
+  - ``ffprobe_utils``   — ffprobe_validate, ffprobe_duration,
+    _verify_output_resolution, _identify_file_type.
+  - ``temp_manager``    — _temp_path_for, _worker_temp_dir.
+
+"""
+
+
+
+
+# ──────────────────────────────────────────────
+#  ENCODER WORKER (QThread, from PySide6 ver, extended)
+# ──────────────────────────────────────────────
 
 def scan_input_files(in_dir: Path, extensions: set[str]) -> list[Path]:
     """Collect the transcodable files under *in_dir* (v4.7.0).
@@ -3139,8 +3436,6 @@ def resolve_gpu_encoder(engine: str, video_codec, env):
     return (None, None)
 
 
-
-
 class EncoderWorker(QThread):
     log_msg       = Signal(str)
     progress_msg  = Signal(str, int, int)   # (filename, current, total)
@@ -3208,8 +3503,6 @@ class EncoderWorker(QThread):
         lane: str = "",
         ffmpeg_threads: int | None = None,
     ):
-
-
         super().__init__()
         self.in_dir = in_dir
         self.out_dir = out_dir
@@ -3264,30 +3557,27 @@ class EncoderWorker(QThread):
         # av1an cannot drive NVENC — which also means no pre-scale
         # intermediate: the ffmpeg path scales inline).
         self._gpu_encoder: str | None = None
-        # Resolved at run() time — kept on self so _encode_one can read it
-        # without changing its call signature (which is invoked recursively
-        # by the y4m-pipe-break retry path).
-        self._resolved_threads_per_worker = 0
-        self._stop = False
-        self._current_temps: list[Path] = []   # temps for the file currently being processed
-        self._sources_to_delete: list[Path] = []  # sources deferred for deletion after final cleanup
-        self.success_count = 0
-        self.fail_count = 0
-        # v4.3.0: tracks files skipped because the output already existed
-        # with a matching codec. Reported in the final summary as
-        # "Skipped: N" alongside Success/Failed.
-        self.skipped_count = 0
+        self._gpu_api: str | None = None
+        # v4.2.1: quiet mode by default. Tech-detail log lines (CMD:,
+        # live tail of av1an/ffmpeg stderr, DIAGNOSIS blocks, resolution
+        # map, pre-flight validation table, heartbeat) are gated behind
+        # self.verbose. Default False = only per-file success/fail +
+        # final summary. Pass --verbose (or set
+        # env.av1an_flags["verbose"]=True) for the full tech dump.
+        self.verbose = bool(env.av1an_flags.get("verbose", False))
         # v4.3.0: skip-existing detection. When True (default), the
         # worker probes the output file before encoding; if it already
-        # exists with a matching video+audio codec, the file is skipped.
+        # exists with a matching video+audio codec (and matching
+        # resolution when scaling was requested), the file is skipped
+        # instead of re-encoded. Pass --force-reencode (or set
+        # env.av1an_flags["skip_existing"]=False) to disable.
         self.skip_existing = bool(env.av1an_flags.get("skip_existing", True))
-        # v4.4.3: verbose flag (was missing in launcher script, causing
-        # AttributeError when _check_disk_space referenced self.verbose).
-        self.verbose = bool(env.av1an_flags.get("verbose", False))
         # v4.4.0: per-file encode timeout (seconds). Default 86400s = 24h,
         # up from v4.0.0's 7200s = 2h. A 30GB 1080p BluRay rip at SVT-AV1
         # preset 6 (~5-10 fps) on a 2-hour movie takes 4-10 hours; the old
-        # 2h timeout killed massive-file encodes partway through.
+        # 2h timeout killed massive-file encodes partway through. The STOP
+        # button handles user-initiated aborts; this timeout is just a
+        # safety net for truly wedged processes. Configurable via --timeout.
         self.encode_timeout = int(env.av1an_flags.get("encode_timeout", 86400))
         # v4.4.4: inline_scale — when True and a target resolution is
         # selected, the scale filter is passed directly to av1an via
@@ -3303,6 +3593,19 @@ class EncoderWorker(QThread):
         # the scale filter into av1an's --ffmpeg-filter-args without
         # changing its (recursively-called) signature.
         self._current_scale_filter: str = ""
+        # Resolved at run() time — kept on self so _encode_one can read it
+        # without changing its call signature (which is invoked recursively
+        # by the y4m-pipe-break retry path).
+        self._resolved_threads_per_worker = 0
+        self._stop = False
+        self._current_temps: list[Path] = []   # temps for the file currently being processed
+        self._sources_to_delete: list[Path] = []  # sources deferred for deletion after final cleanup
+        self.success_count = 0
+        self.fail_count = 0
+        # v4.3.0: tracks files skipped because the output already existed
+        # with a matching codec. Reported in the final summary as
+        # "Skipped: N" alongside Success/Failed.
+        self.skipped_count = 0
         # v5-02: track consecutive failures with the same error pattern.
         # After 3 consecutive same-pattern failures, auto-abort the queue.
         self._consecutive_fail_count = 0
@@ -3316,8 +3619,6 @@ class EncoderWorker(QThread):
         self.lane = lane
         self.ffmpeg_threads = ffmpeg_threads
         self._temp_dir = _worker_temp_dir(os.getpid(), lane=lane)
-
-
         # v6-06: KeepAwake instance — started in run(), stopped in finally.
         # mouse_nudge defaults to False (opt-in) to avoid surprising the
         # user with cursor movement. systemd-inhibit is always-on when
@@ -3327,7 +3628,9 @@ class EncoderWorker(QThread):
             enable_mouse_nudge=False,
         )
         self._encode_start_time = 0.0
-        # v4.4.0: per-file context for combined status lines.
+        # v4.4.0: per-file context for combined status lines. Stashed
+        # by _process_one_file so downstream methods can emit
+        # "[N/total] filename — STATUS" without changing their signatures.
         self._current_idx = 0
         self._current_total = 0
         self._current_filename = ""
@@ -3339,22 +3642,115 @@ class EncoderWorker(QThread):
         return f"{self._current_filename} — " if self._current_filename else ""
 
     def _vlog(self, msg: str) -> None:
-        """v4.2.1: Verbose-only log emit. No-op unless self.verbose is True."""
+        """Verbose-only log emit. No-op unless self.verbose is True.
+
+        v4.2.1: the default log output is quiet — only per-file
+        success/fail + final summary. All tech detail (CMD: lines,
+        live tail of av1an/ffmpeg stderr, DIAGNOSIS blocks, resolution
+        maps, pre-flight validation, heartbeats) goes through _vlog so
+        it's suppressed by default. Pass --verbose to see it.
+        """
         if self.verbose:
             self.log_msg.emit(msg)
 
     def _compute_intelligent_worker_count(self) -> tuple[int, int]:
         """Compute ``(worker_count, threads_per_worker)`` to prevent thread
-        oversubscription on high-core-count machines. Delegates to the
-        module-level ``_compute_intelligent_worker_count_for`` so the GUI
-        probe banner can call the same math without an EncoderWorker
-        instance. See the module-level docstring for the full algorithm.
+        oversubscription on high-core-count machines.
+
+        PROBLEM (v4.0.0 and earlier)
+        ----------------------------
+        ``run()`` set ``worker_count = max(1, physical_cores - 1)`` and
+        passed no per-chunk thread cap to the encoder. SVT-AV1's default
+        ``--threads 0`` means "use all logical cores," so each chunk-parallel
+        worker spawned an SvtAv1EncApp process that grabbed every logical
+        thread. On a 28-thread Xeon (14 physical cores), 13 workers × 28
+        threads = ~364 active threads on 28 logical CPUs — the kernel
+        scheduler drowns, I/O wait escalates, and the box hard-locks even
+        though no single process is at fault. The 1-second STOP-button
+        poll in ``_run_with_stop_check`` can't get scheduled, so even
+        clicking STOP doesn't recover it.
+
+        v4.0.0 made it WORSE for the phone-video workload because the
+        ``--chunk-method select`` auto-override keeps the pipeline tighter
+        (no Hybrid warm-up between chunks), so more SVT-AV1 instances hit
+        full tilt at the same instant.
+
+        SOLUTION
+        --------
+        Budget the total thread count to ``logical_threads - 1`` (one
+        logical thread reserved for OS/UI), then split that budget across
+        chunk-parallel workers. Each encoder instance gets
+        ``--threads N`` so it can't grab more than its share.
+
+        Algorithm
+        ---------
+        1. ``budget = max(1, logical_threads - 1)`` — leave 1 logical
+           thread for OS / UI / av1an orchestrator.
+        2. ``ideal_tpw = 4`` — empirical sweet spot for SVT-AV1, x265,
+           and vpxenc. Beyond ~6 threads per encoder instance you hit
+           memory-bandwidth contention and diminishing returns.
+        3. ``target_workers = max(1, budget // ideal_tpw)``.
+        4. Cap ``target_workers`` at ``max(1, physical_cores - 1)`` so
+           chunk-parallel never exceeds the physical core count.
+        5. ``threads_per_worker = max(1, budget // target_workers)``.
+        6. Apply user overrides (``self.max_workers`` /
+           ``self.threads_per_worker_override``) if provided.
+
+        Examples
+        --------
+          4-core / 8-thread laptop:
+            budget=7, target_workers=7//4=1, tpw=7//1=7  → 1×7 = 7
+          8-core / 16-thread desktop:
+            budget=15, target_workers=15//4=3, tpw=15//3=5 → 3×5 = 15
+          14-core / 28-thread Xeon (the user's box):
+            budget=27, target_workers=27//4=6, tpw=27//6=4 → 6×4 = 24
+            (leaves 4 logical threads for OS/UI breathing room)
+          32-core / 64-thread EPYC:
+            budget=63, target_workers=63//4=15, tpw=63//15=4 → 15×4=60
+          1-core / 2-thread VM:
+            budget=1, target_workers=1, tpw=1 → 1×1 = 1
+
+        Returns ``(worker_count, threads_per_worker)``. Both are ≥1.
         """
-        return _compute_intelligent_worker_count_for(
-            self.env,
-            max_workers=self.max_workers,
-            threads_per_worker_override=self.threads_per_worker_override,
-        )
+        physical = max(1, self.env.cpu.physical_cores)
+        logical = max(1, self.env.cpu.logical_threads)
+
+        # User override short-circuit (highest priority).
+        if self.max_workers is not None and self.threads_per_worker_override is not None:
+            wc = max(1, int(self.max_workers))
+            tpw = max(1, int(self.threads_per_worker_override))
+            return wc, tpw
+
+        # Budget: leave 1 logical thread for OS / UI / av1an orchestrator.
+        budget = max(1, logical - 1)
+
+        # Ideal threads per encoder instance — empirical sweet spot.
+        # v4.1.0 used 4; v4.1.1 bumped to 6 because SVT-AV1 with only 4
+        # threads was too slow per-chunk, making the total throughput
+        # feel "borked" even though the thread budget was correct.
+        # With 6 threads per worker, SVT-AV1 has enough parallelism for
+        # motion estimation while staying under the logical-thread budget.
+        IDEAL_THREADS_PER_WORKER = 6
+
+        # Target worker count from budget / ideal_tpw.
+        target_workers = max(1, budget // IDEAL_THREADS_PER_WORKER)
+
+        # Cap at physical_cores - 1 so chunk-parallel doesn't exceed
+        # physical core count (avoids L3 cache thrash on chiplet CPUs).
+        max_by_phys = max(1, physical - 1) if physical > 1 else 1
+        target_workers = min(target_workers, max_by_phys)
+
+        # Apply --max-workers override if provided (still cap by physical).
+        if self.max_workers is not None:
+            target_workers = min(max(1, int(self.max_workers)), max_by_phys)
+
+        # Compute threads per worker.
+        if self.threads_per_worker_override is not None:
+            tpw = max(1, int(self.threads_per_worker_override))
+        else:
+            tpw = max(1, budget // target_workers)
+
+        return target_workers, tpw
 
     def _run_with_stop_check(
         self,
@@ -3489,8 +3885,10 @@ class EncoderWorker(QThread):
                         pass
 
         tail_prefix = f"{log_prefix}│ "
-        # v4.4.2: gate live tail behind --verbose. The user wants just
-        # start + finish lines, no per-frame progress chatter.
+        # v4.2.1: gate live tail behind self.verbose. Default is quiet —
+        # no per-frame ffmpeg/av1an output in the GUI log. The buffer
+        # still captures everything for diagnostic purposes (returned
+        # to caller as stdout/stderr).
         tail_emit = self.log_msg.emit if self.verbose else None
         t_out = threading.Thread(
             target=_drain,
@@ -3568,7 +3966,8 @@ class EncoderWorker(QThread):
 
             # v4.4.1: heartbeat gated behind --verbose. The user wants
             # just start + finish lines — no "still encoding" chatter
-            # in between.
+            # in between. If a 10-hour encode looks hung without the
+            # heartbeat, they can run with --verbose to see it.
             now = time.monotonic()
             if self.verbose and now - last_heartbeat >= HEARTBEAT_INTERVAL:
                 elapsed = int(now - start_time)
@@ -3703,20 +4102,6 @@ class EncoderWorker(QThread):
             if ffmpeg_enc == "libx265":
                 threads = min(threads, 16)
             cmd += ["-threads", str(threads)]
-
-        # v4.7.0: CPU lane thread cap in hybrid mode (the GPU lane's
-        # NVENC job keeps ~2 threads for decode/mux). Never applied on
-        # the GPU path — NVENC throughput is silicon-bound, not
-        # thread-bound. Skipped when the cap is 0/unset.
-        if self._gpu_encoder is None and self.ffmpeg_threads:
-            # v4.7.1: libx265 maps -threads to frame-threads, capped at
-            # X265_MAX_FRAME_THREADS (16) — larger values abort the
-            # encoder ("frameNumThreads must be [0 .. X265_MAX_FRAME_
-            # THREADS)"). SVT-AV1 and libvpx accept the full budget.
-            threads = self.ffmpeg_threads
-            if ffmpeg_enc == "libx265":
-                threads = min(threads, 16)
-            cmd += ["-threads", str(threads)]
         cmd += audio_args + mux_flags + [
             "-y",
             str(output_f),
@@ -3827,7 +4212,6 @@ class EncoderWorker(QThread):
             all_files = sorted(self.file_subset)
         else:
             all_files = scan_input_files(self.in_dir, self.extensions)
-
         total = len(all_files)
 
         if total == 0:
@@ -3868,18 +4252,20 @@ class EncoderWorker(QThread):
                         f"threads_per_worker={self.threads_per_worker_override!r})"
                     )
         self.log_msg.emit(f"Found {total} file(s) to process.")
-        self.log_msg.emit(f"Temp dir: {self._temp_dir}")
+        self._vlog(f"Temp dir: {self._temp_dir}")
 
         # ── Pre-scan: show each file's source → output resolution ──
+        # v4.2.1: resolution map is verbose-only.
         needs_scale = (
             self.resolution.width is not None
             and self.resolution.height is not None
         )
-        if needs_scale:
-            self.log_msg.emit(f"Output resolution: {self.resolution.width}x{self.resolution.height} ({self.resolution.aspect_label})")
-        else:
-            self.log_msg.emit("Output resolution: Original (no scaling)")
-        self.log_msg.emit("─── FILE RESOLUTION MAP ───")
+        if self.verbose:
+            if needs_scale:
+                self._vlog(f"Output resolution: {self.resolution.width}x{self.resolution.height} ({self.resolution.aspect_label})")
+            else:
+                self._vlog("Output resolution: Original (no scaling)")
+            self._vlog("─── FILE RESOLUTION MAP ───")
         self._file_res_map: dict[Path, tuple] = {}  # file -> (src_w, src_h, out_w, out_h)
         if self.env.ffprobe_path:
             for f in all_files:
@@ -3894,15 +4280,19 @@ class EncoderWorker(QThread):
                 if sw and sh:
                     ow, oh = (self.resolution.width, self.resolution.height) if needs_scale else (sw, sh)
                     self._file_res_map[f] = (sw, sh, ow, oh)
-                    arrow = "->" if needs_scale else "="
-                    action = "" if needs_scale or sw == ow else " (no change)"
-                    self.log_msg.emit(f"  {f.name:<40s} {sw:>5}x{sh:<5} {arrow} {ow:>5}x{oh}{action}")
+                    if self.verbose:
+                        arrow = "->" if needs_scale else "="
+                        action = "" if needs_scale or sw == ow else " (no change)"
+                        self._vlog(f"  {f.name:<40s} {sw:>5}x{sh:<5} {arrow} {ow:>5}x{oh}{action}")
                 else:
                     self._file_res_map[f] = (None, None, self.resolution.width if needs_scale else None, self.resolution.height if needs_scale else None)
-                    self.log_msg.emit(f"  {f.name:<40s} (unknown resolution)")
+                    if self.verbose:
+                        self._vlog(f"  {f.name:<40s} (unknown resolution)")
         else:
-            self.log_msg.emit("  (ffprobe unavailable — resolution map skipped)")
-        self.log_msg.emit("───────────────────────────")
+            if self.verbose:
+                self._vlog("  (ffprobe unavailable — resolution map skipped)")
+        if self.verbose:
+            self._vlog("───────────────────────────")
 
         # ── v5-04: Pre-flight validation pass ──
         # Scan all files with ffprobe BEFORE the encode loop. Report how
@@ -3932,14 +4322,19 @@ class EncoderWorker(QThread):
                             reason = "no video stream" if not has_video else f"too short ({duration:.1f}s)"
                             invalid_samples.append(f"  {f.name}: {reason}")
 
-            self.log_msg.emit("─── PRE-FLIGHT VALIDATION ───")
-            self.log_msg.emit(f"  Valid files:   {valid_count}")
-            self.log_msg.emit(f"  Invalid files: {invalid_count}")
-            if invalid_samples:
-                self.log_msg.emit(f"  First {len(invalid_samples)} invalid:")
-                for s in invalid_samples:
-                    self.log_msg.emit(s)
-            self.log_msg.emit("─────────────────────────────")
+            # The validation table is user-facing whenever anything is
+            # invalid — the counts + samples ARE the actionable
+            # diagnostic for the ABORT below. Clean runs (zero invalid)
+            # print nothing and stay quiet.
+            if invalid_count > 0:
+                self.log_msg.emit("─── PRE-FLIGHT VALIDATION ───")
+                self.log_msg.emit(f"  Valid files:   {valid_count}")
+                self.log_msg.emit(f"  Invalid files: {invalid_count}")
+                if invalid_samples:
+                    self.log_msg.emit(f"  First {len(invalid_samples)} invalid:")
+                    for s in invalid_samples:
+                        self.log_msg.emit(s)
+                self.log_msg.emit("─────────────────────────────")
 
             if valid_count == 0 and invalid_count > 0:
                 self.log_msg.emit("")
@@ -3947,12 +4342,12 @@ class EncoderWorker(QThread):
                     f"ABORT: All {invalid_count} file(s) are invalid. "
                     f"Aborting queue — no files to encode."
                 )
-                self.log_msg.emit(
+                self._vlog(
                     "  Common causes: (1) failed yt-dlp downloads (HTML saved as .mp4), "
                     "(2) files on a network mount that's not responding, "
                     "(3) wrong input directory."
                 )
-                self.log_msg.emit(
+                self._vlog(
                     "  Run `file <filename>` on any file to see what it actually is."
                 )
                 self.fail_count = invalid_count
@@ -3963,10 +4358,11 @@ class EncoderWorker(QThread):
                 self.finished_queue.emit(0, self.fail_count)
                 return
             elif invalid_count > 0:
+                # v4.2.1: keep the one-line skip notice (user-facing) but
+                # drop the empty line — it just wastes vertical space.
                 self.log_msg.emit(
-                    f"  {invalid_count} invalid file(s) will be skipped during encoding."
+                    f"  {invalid_count} invalid file(s) will be skipped."
                 )
-                self.log_msg.emit("")
 
         scale_filter = (
             f"scale={self.resolution.width}:{self.resolution.height}:"
@@ -4002,6 +4398,15 @@ class EncoderWorker(QThread):
                 # v5-02: track consecutive failures with the same error pattern.
                 # After 3 consecutive same-pattern failures, auto-abort the queue.
                 if self.fail_count > prev_fail:
+                    # This file failed — extract the failure pattern from the
+                    # last log message (the DIAGNOSIS line or the FAIL line).
+                    # We use the first 80 chars as a coarse pattern fingerprint.
+                    # If the pattern matches the previous failure, increment the
+                    # consecutive counter; otherwise reset it.
+                    # (We can't access the log messages directly from here, so
+                    # we use a simpler heuristic: if the fail count increased
+                    # and the success count didn't, it's a failure. The pattern
+                    # is tracked via _last_fail_pattern set in _encode_one.)
                     pass  # pattern tracking is handled in _process_one_file
                 elif self.success_count > prev_success:
                     # Success resets the consecutive failure counter.
@@ -4020,10 +4425,13 @@ class EncoderWorker(QThread):
                             src.unlink()
                             deleted += 1
                     except OSError:
+                        # Best-effort: a single un-deletable source must not abort
+                        # the rest of the deferred-deletion sweep.
                         pass
-                self.log_msg.emit(f"CLEANED: Removed {deleted} source file(s) after verified transcode.")
+                self.log_msg.emit(f"CLEANED: Removed {deleted} source file(s).")
                 self._sources_to_delete.clear()
 
+            # v4.2.1: single final summary line — no mode prefix.
             # v4.3.0: include skipped count when > 0.
             if self.skipped_count > 0:
                 self.log_msg.emit(
@@ -4042,15 +4450,25 @@ class EncoderWorker(QThread):
     def _process_one_file(self, file_path, idx, total, worker_count, needs_scale, scale_filter):
         """Process a single file end-to-end (validate -> prepare -> encode -> verify).
 
+        Extracted from run() so the per-file control flow is readable.  All
+        `continue` statements from the original loop become early `return`s
+        here.  The caller (run) simply iterates and re-checks `self._stop` at
+        the top of each iteration.
+
         v4.4.0: the per-file banner is NOT emitted upfront. Instead, each
         terminal status (SKIP / OK / FAIL) emits a SINGLE combined line:
           [N/total] filename — SKIP (already av1/opus)
           [N/total] filename — OK: 1.6MB -> 1.3MB (81%)
           [N/total] filename — FAIL: <reason>
+        This halves the log line count for skipped files and makes the
+        status visible at a glance without scrolling. The heartbeat
+        (every 30s) is the only thing emitted mid-encode.
         """
         self.progress_msg.emit(file_path.name, idx, total)
-        # v4.4.0: stash idx/total on self so downstream methods can emit
-        # combined status lines with the [N/total] filename prefix.
+        # v4.4.0: stash idx/total on self so downstream methods
+        # (_verify_and_finalize, _encode_one) can emit combined status
+        # lines with the [N/total] filename prefix without changing
+        # their call signatures.
         self._current_idx = idx
         self._current_total = total
         self._current_filename = file_path.name
@@ -4059,6 +4477,8 @@ class EncoderWorker(QThread):
         self._current_scale_filter = scale_filter or ""
 
         # --- ffprobe pre-validation ---
+        # _validate_file uses _status_prefix() for combined log lines,
+        # which reads self._current_idx/_current_total set above.
         skip, info, src_w, src_h = self._validate_file(file_path)
         if skip:
             # v5-02: a skip is a failure for consecutive-failure tracking.
@@ -4066,16 +4486,17 @@ class EncoderWorker(QThread):
             return  # _validate_file already logged SKIP + incremented fail_count
 
         # --- Determine actual output resolution ---
-        if src_w and src_h:
+        # v4.2.1: source/output resolution is verbose-only.
+        if self.verbose and src_w and src_h:
             out_w, out_h = src_w, src_h
             if needs_scale:
                 out_w, out_h = self.resolution.width, self.resolution.height
-            self.log_msg.emit(f"  Source: {src_w}x{src_h}  ->  Output: {out_w}x{out_h}")
-        else:
+            self._vlog(f"  Source: {src_w}x{src_h}  ->  Output: {out_w}x{out_h}")
+        elif self.verbose:
             if needs_scale:
-                self.log_msg.emit(f"  Source: unknown  ->  Output: {self.resolution.width}x{self.resolution.height}")
+                self._vlog(f"  Source: unknown  ->  Output: {self.resolution.width}x{self.resolution.height}")
             else:
-                self.log_msg.emit(f"  Source: unknown  ->  Output: original")
+                self._vlog(f"  Source: unknown  ->  Output: original")
 
         # --- Pre-scale / symlink + build output path ---
         prepared = self._prepare_input(file_path, src_w, src_h, needs_scale, scale_filter)
@@ -4086,10 +4507,16 @@ class EncoderWorker(QThread):
         encode_input, output_f = prepared
 
         # v4.3.0: skip-existing detection. If the output file already
-        # exists with a matching video+audio codec, skip the encode.
+        # exists with a matching video+audio codec (and matching
+        # resolution when scaling was requested), skip the encode
+        # entirely. This is the default (--skip-existing); pass
+        # --force-reencode to disable. A skip is NOT a failure — it's
+        # treated as a successful no-op and tracked in skipped_count.
         # v4.4.0: moved ABOVE the disk-space check so skipped files
-        # don't trigger disk-space warnings. Combined into a single
-        # log line with the [N/total] prefix.
+        # don't trigger disk-space warnings. A skipped file writes
+        # nothing to disk, so warning about free space for it is noise
+        # that buries the SKIP status the user actually needs to see.
+        # Also: combined into a single log line with the [N/total] prefix.
         if self.skip_existing and self._output_already_encoded(file_path, output_f):
             self.skipped_count += 1
             vcodec = self.video_codec.ffprobe_codec_name or "?"
@@ -4097,8 +4524,17 @@ class EncoderWorker(QThread):
             self.log_msg.emit(
                 f"[{idx}/{total}] {file_path.name} — SKIP (already {vcodec}/{acodec})"
             )
+            # v5-02: a skip counts as a success for consecutive-failure
+            # tracking — it's not a failure, and the queue shouldn't
+            # auto-abort on a run of skips.
             self._check_consecutive_failures(file_path, accepted=True)
+            # Clean up any temps _prepare_input may have created (symlinks
+            # for av1an, pre-scaled intermediates). The output file
+            # itself is NOT touched.
             self._cleanup_current_temps()
+            # Defer source deletion if requested — a skip is a successful
+            # transcode from the user's perspective (the output exists
+            # and matches their codec selection).
             if self.delete_source:
                 self._sources_to_delete.append(file_path)
             return
@@ -4109,9 +4545,12 @@ class EncoderWorker(QThread):
         # we're actually about to encode (after the skip-existing check).
         self._check_disk_space(file_path, output_f, needs_scale)
 
-        # v4.4.0: emit the per-file banner HERE (not at the top) so skipped
-        # files don't get a dangling "[N/total] filename" line. The final
-        # OK/FAIL status line at the end repeats the prefix.
+        # v4.4.0: emit the per-file banner HERE (not at the top of
+        # _process_one_file) so skipped files don't get a dangling
+        # "[N/total] filename" line with no status. The heartbeat will
+        # fire during the encode to show progress. The final OK/FAIL
+        # status line at the end of the encode will repeat the prefix,
+        # but that's fine — it's how the user matches status to file.
         self.log_msg.emit(f"[{idx}/{total}] {file_path.name}")
 
         # --- Encode ---
@@ -4205,12 +4644,19 @@ class EncoderWorker(QThread):
             info = ffprobe_validate(file_path, self.env.ffprobe_path)
         if info is None:
             if self.force:
+                # User-facing: force skips the validation gate, so the
+                # log must show WHICH files are attempting blind encodes
+                # — a silent skip hides exactly the failure mode force
+                # exists for.
                 self.log_msg.emit(
-                    f"WARN: ffprobe could not read {file_path.name} — "
-                    f"attempting encode anyway (force=True)."
+                    f"{self._status_prefix()}WARN: ffprobe could not read "
+                    f"{file_path.name} — attempting encode anyway (force=True)."
                 )
             else:
-                # Identify the file's actual type via `file` command.
+                # Identify the file's actual type via `file` command. This
+                # reveals "HTML document" (failed yt-dlp download) vs "data"
+                # (truncated/encrypted) vs "ISO Media" (valid MP4 that ffprobe
+                # just can't parse). Combined single-line status with prefix.
                 file_type = _identify_file_type(file_path)
                 self.log_msg.emit(f"{self._status_prefix()}SKIP: not a valid video (ffprobe could not read it)")
                 if file_type and self.verbose:
@@ -4378,9 +4824,15 @@ class EncoderWorker(QThread):
         target_dir.mkdir(parents=True, exist_ok=True)
 
         ext = self.container.ext
+        # v4.10.0: scrub stale codec/container tags (and this app's own
+        # earlier suffixes) from the source stem — a title that still
+        # says x264/webm on an AV1/MKV output misdescribes the archive.
+        stem = clean_title(file_path.stem)
+        if stem != file_path.stem:
+            self._vlog(f"  Title: '{file_path.stem}' -> '{stem}'")
         # Always add resolution suffix when a target resolution is selected
         res_suffix = f"_{self.resolution.width}x{self.resolution.height}" if needs_scale else ""
-        output_f = target_dir / f"{file_path.stem}{res_suffix}_archived.{ext}"
+        output_f = target_dir / f"{stem}{res_suffix}_archived.{ext}"
 
         return (encode_input, output_f)
 
@@ -4455,26 +4907,41 @@ class EncoderWorker(QThread):
           - audio stream codec_name matches self.audio_profile.ffprobe_codec_name
             (when both the profile and the file have an audio stream)
           - if scaling was requested, output resolution matches the target
+
+        Returns False (proceed with encode) otherwise — including when
+        ffprobe is unavailable, the file is unreadable, or any codec
+        mismatch is detected. In the False cases, the encode will
+        overwrite the existing output (treats it as stale/corrupt).
+
+        CRF/preset are NOT verified because they're encoder settings
+        not reliably stored in container metadata. The user must use
+        --force-reencode if they want to re-encode at a different CRF
+        with the same codec.
         """
         if not output_f.exists():
             return False
         if not self.env.ffprobe_path:
+            # Can't verify codec — be safe and re-encode.
             return False
         info = ffprobe_validate(output_f, self.env.ffprobe_path)
         if info is None:
+            # File exists but unreadable — treat as needing re-encode.
             return False
         streams = info.get("streams", [])
         vstream = next((s for s in streams if s.get("codec_type") == "video"), None)
         astream = next((s for s in streams if s.get("codec_type") == "audio"), None)
         if not vstream:
             return False
+        # Video codec check.
         expected_v = self.video_codec.ffprobe_codec_name
         if expected_v and vstream.get("codec_name") != expected_v:
             return False
+        # Audio codec check (only if both profile and file have audio).
         expected_a = self.audio_profile.ffprobe_codec_name
         if expected_a and astream:
             if astream.get("codec_name") != expected_a:
                 return False
+        # Resolution check (only when scaling was requested).
         if self.resolution.width is not None and self.resolution.height is not None:
             actual_w = int(vstream.get("width", 0) or 0)
             actual_h = int(vstream.get("height", 0) or 0)
@@ -4519,7 +4986,8 @@ class EncoderWorker(QThread):
         # ── Choose encode path: av1an or ffmpeg fallback ──
         if self.use_ffmpeg_fallback:
             # ── Pure ffmpeg encode path ──
-            self.log_msg.emit(f"  Mode: ffmpeg ({self.video_codec.ffmpeg_encoder})")
+            # v4.2.1: Mode banner is verbose-only.
+            self._vlog(f"  Mode: ffmpeg ({self.video_codec.ffmpeg_encoder})")
             return self._ffmpeg_fallback_encode(
                 file_path, encode_input, output_f,
             )
@@ -4550,7 +5018,8 @@ class EncoderWorker(QThread):
                 # Fallback to knob's static value if analysis failed
                 static_db = f"{self.audio_level_db:+.1f}".replace("+", "")
                 audio_parts.extend(["-af", f"volume={static_db}dB"])
-                self.log_msg.emit(f"  Audio: static gain {self.audio_level_db:+.1f} dB (analysis unavailable)")
+                # v4.2.1: verbose-only
+                self._vlog(f"  Audio: static gain {self.audio_level_db:+.1f} dB (analysis unavailable)")
 
         audio_str = " ".join(audio_parts)
 
@@ -4572,7 +5041,8 @@ class EncoderWorker(QThread):
         )
         if effective_chunk_method:
             cmd.extend(["--chunk-method", effective_chunk_method])
-        self.log_msg.emit(
+        # v4.2.1: chunk-method banner is verbose-only.
+        self._vlog(
             f"  Chunking: {effective_chunk_method or 'auto'} "
             f"(av1an default if no override)"
         )
@@ -4588,7 +5058,7 @@ class EncoderWorker(QThread):
         # disk space for the intermediate.
         if self.inline_scale and self._current_scale_filter:
             cmd.extend(["--ffmpeg-filter-args", self._current_scale_filter])
-            self.log_msg.emit(
+            self._vlog(
                 f"  Inline scale: enabled (filter passed via "
                 f"--ffmpeg-filter-args, no intermediate file)"
             )
@@ -4601,8 +5071,8 @@ class EncoderWorker(QThread):
             "-o", str(output_f),
         ])
 
-        # Log the full av1an command for debugging
-        self.log_msg.emit(f"  CMD: {' '.join(cmd)}")
+        # v4.2.1: CMD: line is verbose-only (debugging).
+        self._vlog(f"  CMD: {' '.join(cmd)}")
 
         try:
             result = self._run_with_stop_check(
@@ -4621,6 +5091,7 @@ class EncoderWorker(QThread):
                 return False
             if status == "timeout":
                 self.fail_count += 1
+                # v4.2.1: keep user-facing timeout message but shorten it.
                 self.log_msg.emit(f"{self._status_prefix()}FAIL: timeout (exceeded {self.encode_timeout}s limit)")
                 return False
 
@@ -4843,6 +5314,10 @@ class EncoderWorker(QThread):
                     # v4.6.0: scan stdout + stderr (FRAME MISMATCH and
                     # encoder dumps land in stdout).
                     if marker.lower() in combined_out.lower():
+                        # User-facing: a DIAGNOSIS explains a FAILED
+                        # encode attempt — hiding it behind --verbose
+                        # leaves a bare FAIL line (or a silent
+                        # fallback rescue) with no root cause.
                         self.log_msg.emit("")
                         self.log_msg.emit(f"DIAGNOSIS: {summary}")
                         for fix in fixes:
@@ -4857,21 +5332,23 @@ class EncoderWorker(QThread):
                                       "could not open input"):
                             file_type = _identify_file_type(file_path)
                             if file_type:
-                                self.log_msg.emit(f"  File type: {file_type}")
+                                self._vlog(f"  File type: {file_type}")
                                 if "HTML" in file_type or "ASCII" in file_type or "text" in file_type:
-                                    self.log_msg.emit(
+                                    self._vlog(
                                         "  → This is a TEXT file, not a video. "
                                         "Failed yt-dlp download — re-download the source."
                                     )
                                 elif "data" in file_type and "ISO Media" not in file_type:
-                                    self.log_msg.emit(
+                                    self._vlog(
                                         "  → File type is 'data' — truncated, encrypted, "
                                         "or partial download."
                                     )
                         if stop_queue:
                             self._stop = True
+                            # v4.2.1: STOP reason stays user-facing — the user
+                            # needs to know why the queue aborted.
                             self.log_msg.emit(
-                                f"STOP: Skipping remaining files (same {marker} issue)."
+                                f"  STOP: skipping remaining files ({marker} issue)"
                             )
                         diagnosis_emitted = True
                         break
@@ -4889,32 +5366,33 @@ class EncoderWorker(QThread):
                     # briefly before failing), so we must check for the y4m
                     # marker to avoid misdiagnosing chunk-extraction failures
                     # as concat failures.
+                    # v4.2.1: all DIAGNOSIS verbose-only.
                     if ("SUMMARY" in stderr_full
                             and "Average Speed" in stderr_full
                             and "Failed to read y4m frame delimiter" not in combined_out
                             and "FRAME MISMATCH" not in combined_out):
-                        self.log_msg.emit("")
-                        self.log_msg.emit(
+                        self._vlog("")
+                        self._vlog(
                             "DIAGNOSIS: SVT-AV1 encoder completed successfully (SUMMARY"
                             " block found in stderr), but av1an failed to produce the"
                             " output file. This is an av1an concat failure — the encoder"
                             " did its job but av1an's post-encode merge step crashed."
                         )
-                        self.log_msg.emit(
+                        self._vlog(
                             "  This is a known av1an bug on short videos (1-2 scenes)"
                             " where concat of a single chunk fails. Will retry with"
                             " ffmpeg fallback."
                         )
                     else:
-                        self.log_msg.emit("")
-                        self.log_msg.emit(
+                        self._vlog("")
+                        self._vlog(
                             "DIAGNOSIS: Unknown av1an failure. Inspect the full stderr above."
                         )
                         # v5-03: run `file` on the input as a fallback diagnostic.
                         file_type = _identify_file_type(file_path)
                         if file_type:
-                            self.log_msg.emit(f"  File type: {file_type}")
-                        self.log_msg.emit(
+                            self._vlog(f"  File type: {file_type}")
+                        self._vlog(
                             "  Common causes: (1) out of disk space in temp dir, "
                             "(2) AV1 concat failed silently — try installing mkvtoolnix, "
                             "(3) av1an version too old for --concat flag — check av1an --help, "
@@ -4983,10 +5461,13 @@ class EncoderWorker(QThread):
                 # and _ffmpeg_fallback_encode needs it. The finally block below
                 # will clean up everything after the retry completes.
                 if not self._stop and self._can_ffmpeg_fallback():
-                    self.log_msg.emit("")
+                    # User-facing one-liner: the file's encode path just
+                    # changed (av1an → ffmpeg). Quiet mode would otherwise
+                    # report only the eventual OK and hide that av1an is
+                    # failing on this file at all.
                     self.log_msg.emit(
-                        f"  RETRY: Attempting ffmpeg fallback for {file_path.name} "
-                        f"({self.video_codec.ffmpeg_encoder})..."
+                        f"{self._status_prefix()}RETRY: ffmpeg fallback for "
+                        f"{file_path.name} ({self.video_codec.ffmpeg_encoder})..."
                     )
                     # Remove any partial output av1an may have left
                     output_f.unlink(missing_ok=True)
@@ -5004,7 +5485,10 @@ class EncoderWorker(QThread):
                         return True
                     else:
                         self.fail_count += 1
-                        # v4.4.2: only user-facing FAIL for av1an path.
+                        # v4.4.2: this is the ONLY user-facing FAIL for
+                        # the av1an path — emitted when both av1an AND
+                        # ffmpeg fallback failed. The user sees one line,
+                        # not two.
                         self.log_msg.emit(
                             f"{self._status_prefix()}FAIL: av1an + ffmpeg both failed"
                         )
@@ -5016,6 +5500,7 @@ class EncoderWorker(QThread):
                     # No retry possible — this is a systematic issue (stop_queue
                     # was set) or ffmpeg lacks the encoder.
                     self.fail_count += 1
+                    # v4.4.2: emit user-facing FAIL here too.
                     self.log_msg.emit(
                         f"{self._status_prefix()}FAIL: av1an (no ffmpeg fallback available)"
                     )
@@ -5083,7 +5568,12 @@ class EncoderWorker(QThread):
             self._mux_subtitle(file_path, output_f)
 
         self.success_count += 1
-        # v4.4.0: combined single-line status with [N/total] prefix.
+        # v4.2.1: keep user-facing SUCCESS but compact it. Was:
+        #   "SUCCESS: filename (1.6MB -> 1.3MB, 81%, duration 15.0s/15.0s (100%))"
+        # Now (verbose=False):
+        #   "[N/total] filename — OK: 1.6MB -> 1.3MB (81%)"
+        # v4.4.0: combined into single line with [N/total] prefix.
+        # Verbose mode keeps the duration info on the same line.
         prefix = self._status_prefix()
         if self.verbose:
             self.log_msg.emit(
@@ -5334,10 +5824,27 @@ class EncoderWorker(QThread):
     def stop(self):
         self._stop = True
 
+# ════════════════════════════════════════════════════════════════════════════
+# ═══ source_builder ═══
+# ════════════════════════════════════════════════════════════════════════════
+"""SourceBuildWorker (QThread) — builds VS / av1an / ffmpeg from git.
 
-# ──────────────────────────────────────────────
-#  SOURCE BUILD WORKER — compile VS + av1an from git
-# ──────────────────────────────────────────────
+Resolves VapourSynth/av1an ABI mismatches by compiling the affected
+components from source. Installs to the user's home dir (no sudo for
+the install step). v3-08 made this worker stop mutating
+``os.environ`` directly — it carries its own ``_build_env`` snapshot.
+
+v4.7.1: the rebuild is ALWAYS usable, even on a bare system. It
+generates its own dependency tree: missing build tools and libraries
+are installed via the distro package manager (arch/debian/redhat/suse)
+before anything is compiled, and the VapourSynth build is followed by
+a BestSource plugin build (submodules + vapoursynth dev headers from
+the freshly installed VS) so av1an gets a fast, reliable chunk method
+instead of the slow "select" fallback.
+"""
+
+
+
 
 # ──────────────────────────────────────────────
 #  BUILD DEPENDENCY TREE (v4.7.1 — distro-aware)
@@ -5387,6 +5894,10 @@ MANUAL_DEP_NOTE = (
     "zimg development headers{rust} manually, then press REBUILD again."
 )
 
+# v4.8.0: per-GPU-profile build/runtime packages, on top of the base
+# toolchain. nvidia needs nv-codec-headers at ffmpeg build time (the
+# distro ffmpeg already ships nvenc; a matched git build needs the
+# headers); vaapi/qsv need the driver + dev stacks for their vendor.
 GPU_BUILD_PACKAGES: dict[str, dict[str, list[str]]] = {
     "nvenc": {
         "arch":   ["nv-codec-headers"],
@@ -5409,9 +5920,10 @@ GPU_BUILD_PACKAGES: dict[str, dict[str, list[str]]] = {
 }
 
 
-
-
-
+def gpu_dep_packages(api: str, distro_family: str) -> list[str]:
+    """Extra packages for a GPU hardware API on this distro (empty when
+    the family has no packaged set — the log says so)."""
+    return list(GPU_BUILD_PACKAGES.get(api, {}).get(distro_family, []))
 
 
 @dataclass
@@ -5441,243 +5953,9 @@ def build_dep_plan(distro: DistroProfile, build_av1an: bool = True) -> DepPlan:
     return DepPlan(packages=packages, install_cmd=install_cmd,
                    manual_note=manual_note)
 
-"""GPU capability profiles (v4.8.0) — combined card generations.
-
-Cards within the same hardware-encoder generation are functionally
-identical for transcoding, so the dropdown lists CAPABILITY CLASSES,
-not individual SKUs: one Pascal entry covers the GTX 10-series, Tesla
-P40/P4/P100 and mobile chips; one Turing entry covers RTX 20-series,
-GTX 16-series, the Tesla T4 and the crypto-era CMP 30/40/50HX cards.
-
-Oddballs are included with their real capabilities:
-  - CMP 90HX is GA102-based (Ampere NVENC), but CMP 170HX is GA100-based
-    and has NO NVENC at all (like A100/V100/H100 compute boards).
-  - Intel Arc (QSV) and AMD RDNA (VAAPI) cover the rest of the trending
-    list; RDNA 3 added AV1 encode, RDNA 1/2 and GCN can only encode
-    H.264/HEVC.
-
-Pure data + pure functions: no I/O, safe to import anywhere.
-"""
-
-
-import re
-from dataclasses import dataclass
-
 # ──────────────────────────────────────────────
-#  GPU PROFILES
+#  SOURCE BUILD WORKER — compile VS + av1an from git
 # ──────────────────────────────────────────────
-
-@dataclass(frozen=True)
-class GpuProfile:
-    key: str                    # stable id (CLI/UI)
-    label: str                  # dropdown entry
-    vendor: str                 # nvidia | amd | intel | none
-    api: str                    # nvenc | vaapi | qsv | none
-    # codec family → ffmpeg encoder name
-    encoders: dict[str, str]
-    # case-insensitive substrings matched against the detected GPU name
-    # (nvidia-smi / lspci) for auto-detection. First match wins; lists
-    # are ordered most-specific first.
-    match: tuple[str, ...] = ()
-    notes: str = ""
-    # extra args that must come BEFORE -i (hardware device init)
-    hw_device_args: tuple[str, ...] = ()
-    # filter-chain fragment required before the encoder (vaapi hwupload)
-    filter_tail: tuple[str, ...] = ()
-
-
-# NVENC encoders by generation class. Quality control: -rc vbr -cq N
-# (-b:v 0). 8-bit yuv420p everywhere — Pascal 10-bit HEVC runs at half
-# speed and the archival targets here are 8-bit sources.
-_NV = {"h264": "h264_nvenc", "hevc": "hevc_nvenc"}
-
-GPU_PROFILES: list[GpuProfile] = [
-    GpuProfile(
-        key="nv-kepler-maxwell",
-        label="NVIDIA Kepler / Maxwell 1.0 (GTX 600/700/800M) — H.264 only",
-        vendor="nvidia", api="nvenc",
-        encoders={"h264": "h264_nvenc"},
-        match=("GTX 6", "GTX 7", "GT 7", "GTX 8", "GT 8", "840M", "860M", "750"),
-        notes="First NVENC generations: H.264 only, no HEVC.",
-    ),
-    GpuProfile(
-        key="nv-pascal",
-        label="NVIDIA Pascal (GTX 10-series, TITAN Xp, Tesla P40/P4/P100) — H.264 + HEVC 8/10-bit",
-        vendor="nvidia", api="nvenc",
-        encoders=dict(_NV),
-        match=("GTX 10", "1070", "1080", "1060", "1050", "TITAN Xp",
-               "Tesla P40", "Tesla P4", "P100", "Quadro P"),
-        notes="Pascal NVENC: HEVC Main/Main10. 10-bit runs at ~half speed.",
-    ),
-    GpuProfile(
-        key="nv-turing",
-        label="NVIDIA Turing (RTX 20-series, GTX 16-series, Tesla T4, CMP 30/40/50HX) — H.264 + HEVC + B-frames",
-        vendor="nvidia", api="nvenc",
-        encoders=dict(_NV),
-        match=("RTX 20", "GTX 16", "2060", "2070", "2080", "1660", "1650",
-               "Tesla T4", "CMP 30", "CMP 40", "CMP 50"),
-        notes="Turing NVENC: first gen with HEVC B-frames; big quality jump.",
-    ),
-    GpuProfile(
-        key="nv-ampere",
-        label="NVIDIA Ampere (RTX 30-series, A10/A40/A2, CMP 90HX) — H.264 + HEVC (no AV1 encode)",
-        vendor="nvidia", api="nvenc",
-        encoders=dict(_NV),
-        match=("RTX 30", "3090", "3080", "3070", "3060", "3050",
-               "A10 ", "A40", "A2 ", "CMP 90"),
-        notes="Ampere added AV1 DECODE but not encode — AV1 stays on CPU.",
-    ),
-    GpuProfile(
-        key="nv-ada",
-        label="NVIDIA Ada / Blackwell (RTX 40/50-series, L4/L40) — H.264 + HEVC + AV1 10-bit",
-        vendor="nvidia", api="nvenc",
-        encoders={"h264": "h264_nvenc", "hevc": "hevc_nvenc", "av1": "av1_nvenc"},
-        match=("RTX 40", "RTX 50", "4090", "4080", "4070", "4060",
-               "5090", "5080", "5070", "5060", "L4", "L40"),
-        notes="Ada introduced AV1 NVENC; Blackwell doubles AV1 throughput.",
-    ),
-    GpuProfile(
-        key="nv-compute",
-        label="NVIDIA data-center compute (V100/A100/H100, CMP 170HX) — no NVENC (CPU path)",
-        vendor="nvidia", api="none",
-        encoders={},
-        match=("V100", "A100", "H100", "B200", "GB200", "CMP 170"),
-        notes="Compute boards ship without NVENC silicon. CMP 170HX is "
-              "GA100-based — the fastest mining card that cannot hardware-encode.",
-    ),
-    GpuProfile(
-        key="intel-arc",
-        label="Intel Arc (Alchemist A-series, Battlemage B-series) — QSV: H.264 + HEVC + AV1",
-        vendor="intel", api="qsv",
-        encoders={"h264": "h264_qsv", "hevc": "hevc_qsv", "av1": "av1_qsv"},
-        match=("Arc A", "Arc B", "A380", "A750", "A770", "B570", "B580"),
-        notes="Arc media engines encode AV1 8/10-bit — best value encode card.",
-    ),
-    GpuProfile(
-        key="intel-xe",
-        label="Intel Iris / UHD integrated (Gen9–Xe) — QSV: H.264 + HEVC",
-        vendor="intel", api="qsv",
-        encoders={"h264": "h264_qsv", "hevc": "hevc_qsv"},
-        match=("Iris", "UHD", "HD Graphics"),
-        notes="Integrated media engines; HEVC 8/10-bit, no AV1 encode.",
-    ),
-    GpuProfile(
-        key="amd-rdna3",
-        label="AMD RDNA 3 (RX 7000-series) — VAAPI: H.264 + HEVC + AV1",
-        vendor="amd", api="vaapi",
-        encoders={"h264": "h264_vaapi", "hevc": "hevc_vaapi", "av1": "av1_vaapi"},
-        match=("RX 7", "7900", "7800", "7700", "7600"),
-        notes="RDNA 3 VCN: first AMD generation with AV1 encode.",
-    ),
-    GpuProfile(
-        key="amd-rdna12",
-        label="AMD RDNA 1/2 (RX 5000/6000-series) — VAAPI: H.264 + HEVC (AV1 decode only)",
-        vendor="amd", api="vaapi",
-        encoders={"h264": "h264_vaapi", "hevc": "hevc_vaapi"},
-        match=("RX 5", "RX 6", "5700", "5600", "6800", "6700", "6600", "6500"),
-        notes="RDNA 2 has AV1 decode only — AV1 encode stays on CPU.",
-    ),
-    GpuProfile(
-        key="amd-gcn",
-        label="AMD GCN 4/5 / Vega (RX 400/500, Vega 56/64) — VAAPI: H.264 + HEVC",
-        vendor="amd", api="vaapi",
-        encoders={"h264": "h264_vaapi", "hevc": "hevc_vaapi"},
-        match=("RX 4", "RX 5", "Vega", "580", "570", "480", "470", "64", "56"),
-        notes="The classic crypto-era mining cards (Polaris/Vega).",
-    ),
-    GpuProfile(
-        key="cpu",
-        label="None (CPU-only encode)",
-        vendor="none", api="none",
-        encoders={},
-    ),
-]
-
-GPU_PROFILES_BY_KEY: dict[str, GpuProfile] = {p.key: p for p in GPU_PROFILES}
-
-
-def gpu_profile_by_key(key: str | None) -> GpuProfile | None:
-    if not key:
-        return None
-    return GPU_PROFILES_BY_KEY.get(key)
-
-
-def match_gpu_profile(gpu_name: str) -> GpuProfile | None:
-    """Best-effort auto-detection from a GPU name string (nvidia-smi or
-    lspci output). Case-insensitive; first matching profile wins (the
-    match lists are ordered most-specific first, and the compute boards
-    are matched before the consumer generations they share names with —
-    e.g. 'CMP 170HX' must not hit the Ampere 'A10' style entries)."""
-    if not gpu_name:
-        return None
-    name = gpu_name.lower()
-    for profile in GPU_PROFILES:
-        for frag in profile.match:
-            if frag.lower() in name:
-                return profile
-    return None
-
-
-# ──────────────────────────────────────────────
-#  FFMPEG ARG HELPERS (per hardware API)
-# ──────────────────────────────────────────────
-
-def encoder_for_family(profile: GpuProfile | None, family: str) -> str | None:
-    """Hardware encoder name for a codec family on this profile, or None."""
-    if not profile or profile.api == "none":
-        return None
-    return profile.encoders.get(family)
-
-
-def resolve_vaapi_device() -> str:
-    """First render node, or the classic fallback path. (Best-effort I/O —
-    callers that need purity pass the result into encoder_pre_args.)"""
-    import glob
-    nodes = sorted(glob.glob("/dev/dri/renderD*"))
-    return nodes[0] if nodes else "/dev/dri/renderD128"
-
-
-def encoder_pre_args(profile: GpuProfile, vaapi_device: str | None = None) -> list[str]:
-    """Args that must precede -i (hardware device initialisation)."""
-    if profile.api == "vaapi":
-        dev = vaapi_device or resolve_vaapi_device()
-        return ["-vaapi_device", dev]
-    if profile.api == "qsv":
-        return ["-init_hw_device", "qsv=hw"]
-    return []
-
-
-def encoder_filter_chain(profile: GpuProfile) -> list[str]:
-    """Filter args that upload software frames to the hardware surface
-    format (VAAPI encoders only accept hw frames; -vaapi_device makes
-    its device the default for hwupload)."""
-    if profile.api == "vaapi":
-        return ["-vf", "format=nv12,hwupload"]
-    return []
-
-
-def encoder_quality_args(api: str, encoder: str, crf: int, preset: int) -> list[str]:
-    """Constant-quality args for a hardware encoder. NVENC maps the CPU
-    preset tiers to p-presets; QSV uses very_fast/medium; VAAPI uses CQP
-    rate mode which has no preset knob."""
-    if api == "nvenc":
-        if preset <= 6:
-            p = "p7"
-        elif preset <= 8:
-            p = "p5"
-        else:
-            p = "p4"
-        return ["-preset", p, "-tune", "hq", "-rc", "vbr",
-                "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p",
-                "-g", "240"]
-    if api == "qsv":
-        p = "veryslow" if preset <= 6 else ("medium" if preset <= 8 else "very_fast")
-        return ["-preset", p, "-global_quality", str(crf),
-                "-pix_fmt", "yuv420p", "-g", "240"]
-    if api == "vaapi":
-        return ["-rc_mode", "CQP", "-qp", str(crf), "-g", "240"]
-    return []
-
 
 class SourceBuildWorker(QThread):
     """Builds VapourSynth and/or av1an from git to resolve ABI mismatches.
@@ -6382,6 +6660,15 @@ class SourceBuildWorker(QThread):
     def stop(self):
         self._stop = True
 
+# ════════════════════════════════════════════════════════════════════════════
+# ═══ ui_theme ═══
+# ════════════════════════════════════════════════════════════════════════════
+"""MMD3 retro-futuristic media console Qt stylesheet (QSS string).
+
+Brushed aluminum panels, amber/green LED displays, beveled metallic
+group boxes, modernized with rounded corners, subtle glow, and
+glassmorphism hints. Pure string constant — no imports at all.
+"""
 
 # ──────────────────────────────────────────────
 #  MAIN WINDOW (merged UI from all 3)
@@ -6696,6 +6983,300 @@ QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
 }
 """
 
+# ════════════════════════════════════════════════════════════════════════════
+# ═══ radio_knob ═══
+# ════════════════════════════════════════════════════════════════════════════
+"""RadioKnob widget — retro radio-style rotary knob.
+
+A self-contained PySide6 widget (arc range, tick marks, glowing
+indicator dot). Has no internal package dependencies — only PySide6
+and ``math`` from the stdlib — so it can be imported standalone.
+"""
+
+
+
+# ──────────────────────────────────────────────
+#  RADIO KNOB WIDGET (oldschool rotary control)
+# ──────────────────────────────────────────────
+
+class RadioKnob(QWidget):
+    """
+    A retro radio-style rotary knob widget.
+    Supports arc range, tick marks, and a glowing indicator dot.
+
+    Rotation: 7 o'clock (min) to 5 o'clock (max) = 300 degrees.
+    """
+    valueChanged = Signal(float)
+
+    def __init__(
+        self,
+        parent=None,
+        min_val: float = 0.0,
+        max_val: float = 100.0,
+        default_val: float = 50.0,
+        label: str = "",
+        unit: str = "",
+        color: tuple = (42, 130, 218),
+        num_ticks: int = 17,
+        tick_labels: list[str] | None = None,
+        snap_ticks: bool = False,
+        compact: bool = False,
+    ):
+        super().__init__(parent)
+        self.min_val = min_val
+        self.max_val = max_val
+        self._value = default_val
+        self.label = label
+        self.unit = unit
+        self.color = QColor(*color)
+        self.num_ticks = num_ticks
+        self.tick_labels = tick_labels
+        self.snap_ticks = snap_ticks
+        self._dragging = False
+        self.compact = compact
+
+        # Arc geometry: 300-degree sweep, centered at 12 o'clock
+        self._arc_start = 210.0   # degrees (7 o'clock)
+        self._arc_span = -300.0   # negative = clockwise
+
+        # Scaling factor for compact mode (~70% of full size)
+        s = 0.70 if compact else 1.0
+        self._s = s
+        self.setFixedSize(int(180 * s), int(210 * s))
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    # --- Public API ---
+
+    def value(self) -> float:
+        return self._value
+
+    def setValue(self, v: float):
+        v = max(self.min_val, min(self.max_val, v))
+        if self.snap_ticks:
+            v = self._snap(v)
+        if v != self._value:
+            self._value = v
+            self.update()
+            self.valueChanged.emit(v)
+
+    def intValue(self) -> int:
+        return int(round(self._value))
+
+    def _snap(self, v: float) -> float:
+        """Snap to nearest tick."""
+        step = (self.max_val - self.min_val) / max(1, self.num_ticks - 1)
+        return round((v - self.min_val) / step) * step + self.min_val
+
+    def _val_to_angle(self, v: float) -> float:
+        """Map value to angle in degrees (matching the conical gradient)."""
+        ratio = (v - self.min_val) / (self.max_val - self.min_val) if self.max_val != self.min_val else 0
+        return self._arc_start + ratio * self._arc_span  # goes from 210 -> -90
+
+    def _angle_to_val(self, angle_deg: float) -> float:
+        """Map angle back to value."""
+        # Normalize angle relative to arc start
+        ratio = (angle_deg - self._arc_start) / self._arc_span
+        ratio = max(0.0, min(1.0, ratio))
+        v = self.min_val + ratio * (self.max_val - self.min_val)
+        if self.snap_ticks:
+            v = self._snap(v)
+        return v
+
+    # --- Painting ---
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        s = self._s  # scale factor (0.7 for compact, 1.0 for full)
+
+        cx = w / 2
+        cy = h / 2 - 4 * s
+        outer_r = 70 * s
+        knob_r = 40 * s
+        arc_w = max(1, int(8 * s))
+        tick_w = max(1, 1.5 * s)
+        bezel_pad = 6 * s
+
+        # --- Outer bezel ring ---
+        bezel_grad = QRadialGradient(cx, cy, outer_r + bezel_pad)
+        bezel_grad.setColorAt(0.85, QColor(48, 48, 52))
+        bezel_grad.setColorAt(1.0, QColor(26, 26, 30))
+        p.setBrush(QBrush(bezel_grad))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QPointF(cx, cy), outer_r + bezel_pad, outer_r + bezel_pad)
+
+        # --- Inactive arc (dark track) ---
+        p.setPen(QPen(QColor(50, 50, 56), arc_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawArc(QRectF(cx - outer_r, cy - outer_r, outer_r * 2, outer_r * 2),
+                  int(self._arc_start * 16), int(self._arc_span * 16))
+
+        # --- Active arc (colored fill up to current value) ---
+        val_angle = self._val_to_angle(self._value)
+        active_span = val_angle - self._arc_start
+        if abs(active_span) > 0.5:
+            arc_color = QColor(self.color)
+            p.setPen(QPen(arc_color, arc_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawArc(QRectF(cx - outer_r, cy - outer_r, outer_r * 2, outer_r * 2),
+                      int(self._arc_start * 16), int(active_span * 16))
+
+        # --- Tick marks ---
+        for i in range(self.num_ticks):
+            t = i / (self.num_ticks - 1) if self.num_ticks > 1 else 0
+            tick_angle = self._val_to_angle(self.min_val + t * (self.max_val - self.min_val))
+            tick_rad = tick_angle * math.pi / 180.0
+            ox = cx + (outer_r + 12 * s) * (-1) * math.sin(tick_rad)
+            oy = cy + (outer_r + 12 * s) * (-1) * (-math.cos(tick_rad))
+            ix_ = cx + (outer_r + 3 * s) * (-1) * math.sin(tick_rad)
+            iy_ = cy + (outer_r + 3 * s) * (-1) * (-math.cos(tick_rad))
+            p.setPen(QPen(QColor(130, 130, 130), tick_w))
+            p.drawLine(QPointF(ix_, iy_), QPointF(ox, oy))
+
+        # Tick labels (if provided)
+        if self.tick_labels:
+            p.setFont(QFont("Sans", max(5, int(7 * s))))
+            p.setPen(QColor(160, 160, 160))
+            step = max(1, self.num_ticks // len(self.tick_labels))
+            label_idx = 0
+            for i in range(0, self.num_ticks, step):
+                if label_idx >= len(self.tick_labels):
+                    break
+                t = i / (self.num_ticks - 1) if self.num_ticks > 1 else 0
+                tick_angle = self._val_to_angle(self.min_val + t * (self.max_val - self.min_val))
+                tick_rad = tick_angle * math.pi / 180.0
+                lx = cx + (outer_r + 24 * s) * (-1) * math.sin(tick_rad)
+                ly = cy + (outer_r + 24 * s) * (-1) * (-math.cos(tick_rad))
+                txt = self.tick_labels[label_idx]
+                fm = QFontMetrics(p.font())
+                tw = fm.horizontalAdvance(txt)
+                p.drawText(QPointF(lx - tw / 2, ly + 2 * s), txt)
+                label_idx += 1
+
+        # --- Knob body (dark brushed aluminum) ---
+        knob_grad = QRadialGradient(cx - 6 * s, cy - 6 * s, knob_r * 1.3)
+        knob_grad.setColorAt(0.0, QColor(72, 72, 78))
+        knob_grad.setColorAt(0.5, QColor(50, 50, 55))
+        knob_grad.setColorAt(1.0, QColor(34, 34, 38))
+        p.setBrush(QBrush(knob_grad))
+        p.setPen(QPen(QColor(26, 26, 30), max(1, 1.5 * s)))
+        p.drawEllipse(QPointF(cx, cy), knob_r, knob_r)
+
+        # --- Inner shadow ring ---
+        inner_shadow = QRadialGradient(cx, cy, knob_r - 2)
+        inner_shadow.setColorAt(0.85, QColor(0, 0, 0, 0))
+        inner_shadow.setColorAt(1.0, QColor(0, 0, 0, 60))
+        p.setBrush(QBrush(inner_shadow))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QPointF(cx, cy), knob_r - 1, knob_r - 1)
+
+        # --- Indicator line (pointer) ---
+        ptr_angle = self._val_to_angle(self._value)
+        ptr_rad = ptr_angle * 3.14159265 / 180.0
+        ptr_len = knob_r - 8 * s
+        px = cx + ptr_len * (-1) * math.sin(ptr_rad)
+        py = cy + ptr_len * (-1) * (-math.cos(ptr_rad))
+        p.setPen(QPen(QColor(255, 255, 255, 220), max(1, 2.5 * s),
+                     Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(cx, cy), QPointF(px, py))
+
+        # --- Center cap dot ---
+        cap_r = max(2, 5 * s)
+        cap_grad = QRadialGradient(cx, cy, cap_r)
+        cap_grad.setColorAt(0.0, QColor(60, 60, 65))
+        cap_grad.setColorAt(1.0, QColor(30, 30, 34))
+        p.setBrush(QBrush(cap_grad))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QPointF(cx, cy), cap_r, cap_r)
+
+        # --- Glow dot at arc tip ---
+        glow_r = max(3, 10 * s)
+        glow_x = cx + outer_r * (-1) * math.sin(ptr_rad)
+        glow_y = cy + outer_r * (-1) * (-math.cos(ptr_rad))
+        glow = QRadialGradient(glow_x, glow_y, glow_r * 1.2)
+        glow.setColorAt(0.0, QColor(self.color.red(), self.color.green(), self.color.blue(), 200))
+        glow.setColorAt(1.0, QColor(self.color.red(), self.color.green(), self.color.blue(), 0))
+        p.setBrush(QBrush(glow))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QPointF(glow_x, glow_y), glow_r, glow_r)
+
+        p.end()
+
+        # --- Label + value text below knob ---
+        p2 = QPainter(self)
+        p2.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        # Value line (e.g. "32.0 CRF")
+        val_font_sz = max(6, int(13 * s))
+        p2.setFont(QFont("Consolas", val_font_sz, QFont.Weight.Bold))
+        val_color = QColor(self.color.red(), self.color.green(), self.color.blue())
+        p2.setPen(val_color)
+        val_text = f"{self._value:.0f} {self.unit}" if self.unit else f"{self._value:.0f}"
+        p2.drawText(QRectF(0, h - 38 * s, w, 20 * s), Qt.AlignmentFlag.AlignCenter, val_text)
+
+        # Label line (e.g. "Quality")
+        lbl_font_sz = max(5, int(9 * s))
+        p2.setFont(QFont("Consolas", lbl_font_sz, QFont.Weight.Bold))
+        p2.setPen(QColor(160, 160, 160))
+        p2.drawText(QRectF(0, h - 18 * s, w, 16 * s), Qt.AlignmentFlag.AlignCenter, self.label)
+        p2.end()
+
+    # --- Input handling ---
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._update_from_mouse(event.position())
+
+    def mouseMoveEvent(self, event):
+        if self._dragging:
+            self._update_from_mouse(event.position())
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+        step = (self.max_val - self.min_val) / max(1, self.num_ticks - 1)
+        if delta > 0:
+            self.setValue(self._value + step)
+        elif delta < 0:
+            self.setValue(self._value - step)
+
+    def _update_from_mouse(self, pos: QPointF):
+        cx = self.width() / 2
+        cy = self.height() / 2 - 4 * self._s
+        dx = pos.x() - cx
+        dy = pos.y() - cy
+        angle = math.degrees(math.atan2(dx, -dy))  # 0=north, CW positive
+        if angle < 0:
+            angle += 360
+        # Clamp to arc range: 210..510 (which is 210..360 and 0..150)
+        # Our arc: 210 degrees to -90 (=270) degrees clockwise
+        if angle < 210 and angle > 150:
+            # Dead zone at bottom (between 150 and 210)
+            # Push to nearest end
+            angle = 210 if abs(angle - 210) < abs(angle - 510) else 510
+        if angle > 360:
+            angle -= 360  # normalize back to 0..360
+        self.setValue(self._angle_to_val(angle))
+
+# ════════════════════════════════════════════════════════════════════════════
+# ═══ ui_window ═══
+# ════════════════════════════════════════════════════════════════════════════
+"""OpenCodecMaster (QMainWindow) — the main GUI window.
+
+The top-level window that wires together every other module: codec
+profiles (combo boxes), env probe (startup), encoder worker (queue
+execution), source builder (rebuild-from-git button), license notices
+(About dialog), the MMD3 stylesheet, and the RadioKnob widget.
+
+Also exposes ``launch_gui()``, which is the ``QApplication`` entry
+point invoked by ``cli.main()`` and ``python -m opentranscode``.
+"""
+
+
+
 
 class OpenCodecMaster(QMainWindow):
     def __init__(self):
@@ -6709,7 +7290,13 @@ class OpenCodecMaster(QMainWindow):
         self.workers: list[EncoderWorker] = []
         self._hybrid_pending = 0
         self._hybrid_totals = [0, 0]
-
+        self.env: EnvProbe | None = None
+        # CLI overrides recorded by launch_gui(). The env probe runs
+        # ~500ms after the event loop starts (QTimer at the bottom of
+        # __init__), so at launch time there is no live EnvProbe to
+        # write to — overrides land here and _probe_and_init applies
+        # them to the real av1an_flags the moment the probe finishes.
+        self._pending_av1an_flags: dict = {}
         self._pending_deletes: list[Path] = []
 
         self._apply_mmd3_theme()
@@ -6842,8 +7429,12 @@ class OpenCodecMaster(QMainWindow):
         knobs_lay.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
 
         # CRF Knob — amber
+        # default_val mirrors VIDEO_CODECS[0].default_crf (AV1, the initial
+        # codec selection): the combo's changed-signal is only wired AFTER
+        # the box is populated, so nothing refreshes the knob until the
+        # user actually switches codecs.
         self.crf_knob = RadioKnob(
-            min_val=18, max_val=52, default_val=32,
+            min_val=18, max_val=52, default_val=VIDEO_CODECS[0].default_crf,
             label="Quality",
             unit="CRF",
             color=(212, 170, 80),
@@ -6878,17 +7469,22 @@ class OpenCodecMaster(QMainWindow):
         self.vol_knob.valueChanged.connect(self._on_vol_knob_changed)
         knobs_lay.addWidget(self.vol_knob, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        # ── Options row ──
-        opt_row = QHBoxLayout()
-        opt_row.setSpacing(8)
+        # ── Filter row (v4.8.2) ──
+        # The FILTER field holds a long comma-separated extension list; when
+        # it shared one row with four checkboxes and the GPU/ENGINE combos it
+        # was squeezed into a sliver. It now gets its own line together with
+        # the delete-source toggle; the remaining toggles and combos moved
+        # down to the options row below.
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
         opt_lbl = QLabel("FILTER")
         opt_lbl.setFixedWidth(44)
         opt_lbl.setStyleSheet("color: #666; font-size: 7px; letter-spacing: 1px;")
-        opt_row.addWidget(opt_lbl)
+        filter_row.addWidget(opt_lbl)
         self.ext_edit = QLineEdit(", ".join(sorted(DEFAULT_INPUT_EXTENSIONS)))
         self.ext_edit.setFixedHeight(22)
         self.ext_edit.setToolTip("File extensions to process. Separate with commas.")
-        opt_row.addWidget(self.ext_edit)
+        filter_row.addWidget(self.ext_edit, 1)
 
         self.del_check = QCheckBox("Delete source after verify")
         self.del_check.setObjectName("dangerCheck")
@@ -6896,7 +7492,11 @@ class OpenCodecMaster(QMainWindow):
             "Sources are only deleted after all files finish and cleanup passes.\n"
             "If any file fails, you will be prompted before deletion."
         )
-        opt_row.addWidget(self.del_check)
+        filter_row.addWidget(self.del_check)
+
+        # ── Options row ──
+        opt_row = QHBoxLayout()
+        opt_row.setSpacing(8)
 
         # v5-01: Force checkbox — skip ffprobe validation and attempt encode
         # even for files ffprobe cannot read. Use for the rare edge case where
@@ -6914,7 +7514,11 @@ class OpenCodecMaster(QMainWindow):
         )
         opt_row.addWidget(self.force_check)
 
-        # v4.4.3: av1an toggle — UI equivalent of --use-av1an.
+        # v4.4.3: av1an toggle — UI equivalent of --use-av1an. Default OFF
+        # (ffmpeg-only is the reliable default). When ON, the av1an chunk-
+        # parallel encode path runs (requires VapourSynth + source plugins).
+        # The user-facing label is "av1an (chunk-parallel)" so it's clear
+        # what they're opting into without CLI flags.
         self.av1an_check = QCheckBox("av1an (chunk-parallel)")
         self.av1an_check.setToolTip(
             "Use av1an chunk-parallel encoding instead of single-pass ffmpeg.\n"
@@ -6924,6 +7528,28 @@ class OpenCodecMaster(QMainWindow):
             "which is more reliable across distros."
         )
         opt_row.addWidget(self.av1an_check)
+
+        # v4.4.4: inline-scale toggle — UI equivalent of --inline-scale.
+        # Default OFF (use CRF-16 pre-scale intermediate, robust). When ON,
+        # the scale/pad filter chain is passed directly to av1an via
+        # --ffmpeg-filter-args, skipping the intermediate file entirely.
+        # This eliminates the 0.5-0.8x source size temp file that was
+        # crashing 10GB+ encodes with mysterious "ffmpeg error (rc=234)"
+        # messages (lossless intermediate was filling the disk).
+        self.inline_scale_check = QCheckBox("Inline scale (no intermediate)")
+        self.inline_scale_check.setToolTip(
+            "Skip the CRF-16 pre-scale intermediate file when a target\n"
+            "resolution is selected. The scale/pad filter chain is passed\n"
+            "directly to av1an via --ffmpeg-filter-args instead.\n\n"
+            "ON  = no intermediate file, faster, no extra disk usage.\n"
+            "      May fail on older av1an builds with filter-arg quirks.\n"
+            "OFF = pre-scale to a CRF-16 (visually lossless) intermediate\n"
+            "      file first, then encode. More robust but writes a\n"
+            "      0.5-0.8x source size temp file and runs an extra pass.\n\n"
+            "Recommendation: ON for large files (≥10GB) with scaling.\n"
+            "Default OFF for compatibility."
+        )
+        opt_row.addWidget(self.inline_scale_check)
 
         # v4.6.0: ENGINE selector — Auto (GPU if available) / GPU / CPU.
         # Auto uses the NVENC hardware encoder for the selected codec
@@ -6963,15 +7589,17 @@ class OpenCodecMaster(QMainWindow):
         _engine_pref = _engine_flags.get("engine")
         _engine_index = {"auto": 0, "gpu": 1, "cpu": 2, "hybrid": 3}
         self.engine_combo.setCurrentIndex(_engine_index.get(_engine_pref, 0))
+
         # v4.8.0: GPU capability-profile dropdown. Entries combine whole
         # card generations (same silicon = same encoding behaviour) and
         # include data-center + crypto-era oddballs. "Auto-detect" uses
         # the probe's name match; a specific profile forces the API even
         # when auto-match fails. The rebuild-from-git dep tree extends
         # with the selected profile's packages.
+        _GPU_PROFILES = GPU_PROFILES
         self.gpu_combo = QComboBox()
         self.gpu_combo.addItem("GPU: Auto-detect")
-        for _gp in GPU_PROFILES:
+        for _gp in _GPU_PROFILES:
             self.gpu_combo.addItem(f"GPU: {_gp.label}")
         self.gpu_combo.setToolTip(
             "Hardware encoder capability class.\n"
@@ -6982,7 +7610,7 @@ class OpenCodecMaster(QMainWindow):
         )
         self.gpu_combo.setFixedHeight(24)
         _gpu_pref = _engine_flags.get("gpu_profile")
-        _gpu_keys = ["auto"] + [_gp.key for _gp in GPU_PROFILES]
+        _gpu_keys = ["auto"] + [_gp.key for _gp in _GPU_PROFILES]
         self.gpu_combo.setCurrentIndex(
             _gpu_keys.index(_gpu_pref) if _gpu_pref in _gpu_keys else 0
         )
@@ -7006,6 +7634,7 @@ class OpenCodecMaster(QMainWindow):
         _engine_lay.addWidget(_engine_lbl)
         _engine_lay.addWidget(self.engine_combo)
         opt_row.addLayout(_engine_lay)
+        root.addLayout(filter_row)
         root.addLayout(opt_row)
 
         # ── Log + Knobs: horizontal split ──
@@ -7098,7 +7727,9 @@ class OpenCodecMaster(QMainWindow):
 
         copy_lbl = QLabel(
             'AGPL-3.0  |  Jeremy Anderson - <a href="http://dcos.net" '
-            'style="color: #888; text-decoration: none;">dcos.net</a>  (c) 2026'
+            'style="color: #888; text-decoration: none;">dcos.net</a>  |  '
+            '<a href="mailto:info@dcos.net" '
+            'style="color: #888; text-decoration: none;">info@dcos.net</a>  (c) 2026'
         )
         copy_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         copy_lbl.setOpenExternalLinks(True)
@@ -7238,6 +7869,20 @@ class OpenCodecMaster(QMainWindow):
         def _is_vp9_in_mp4(vc, _ap, c) -> bool:
             return vc.ffmpeg_encoder == "libvpx-vp9" and c.ext == "mp4"
 
+        # v4.9.0: Theora/OGV pairing rules. Empirically verified against
+        # ffmpeg 7.x: the mp4 muxer rejects Theora ("could not find tag"),
+        # the webm muxer only takes VP8/VP9/AV1, and the ogg muxer only
+        # takes Theora video (AV1→.ogv fails at header write). MKV+Theora
+        # encodes fine but is an unusual pairing — soft warning only.
+        def _is_theora_in_mp4_webm(vc, _ap, c) -> bool:
+            return vc.ffmpeg_encoder == "libtheora" and c.ext in ("mp4", "webm")
+
+        def _is_theora_in_mkv(vc, _ap, c) -> bool:
+            return vc.ffmpeg_encoder == "libtheora" and c.ext == "mkv"
+
+        def _is_non_theora_in_ogv(vc, _ap, c) -> bool:
+            return c.ext == "ogv" and vc.ffmpeg_encoder != "libtheora"
+
         rules: tuple[tuple, ...] = (
             (_is_hevc,           "INCOMPATIBLE",
              "x265 (HEVC) cannot be muxed into WebM. Use MKV or MP4 instead."),
@@ -7250,6 +7895,15 @@ class OpenCodecMaster(QMainWindow):
              "FLAC in WebM is rarely supported by players. Consider MKV instead."),
             (_is_vp9_in_mp4,     "WARNING",
              "VP9 in MP4 has uneven player support. WebM is the canonical VP9 container."),
+            (_is_theora_in_mp4_webm, "INCOMPATIBLE",
+             f"Theora cannot be muxed into {container.ext.upper()} — "
+             f"the muxer rejects it. Use OGV (canonical) or MKV."),
+            (_is_theora_in_mkv,  "WARNING",
+             "Theora in MKV is valid but unusual — OGV is the canonical "
+             "Theora container."),
+            (_is_non_theora_in_ogv, "INCOMPATIBLE",
+             "Ogg/OGV only muxes Theora video — switch the VIDEO codec to "
+             "Theora or pick a different container."),
         )
 
         # Single-pass evaluation: build the warnings list by filtering
@@ -7315,7 +7969,18 @@ class OpenCodecMaster(QMainWindow):
     @Slot(float)
     def _on_crf_knob_changed(self, val: float):
         direction = "higher quality" if val < 28 else ("balanced" if val < 38 else "smaller file")
-        self._log(f"CRF: {val:.0f} ({direction})")
+        # v4.9.0: Theora's -q:v scale is inverted relative to the knob
+        # (higher q = better); show the translated value so the number the
+        # encoder will actually receive is never a mystery.
+        codec_idx = getattr(self.codec_combo, "currentIndex", lambda: -1)()
+        if 0 <= codec_idx < len(VIDEO_CODECS) and \
+                VIDEO_CODECS[codec_idx].ffmpeg_encoder == "libtheora":
+            self._log(
+                f"CRF: {val:.0f} ({direction}) → Theora -q:v "
+                f"{theora_quality_from_crf(int(round(val)))}"
+            )
+        else:
+            self._log(f"CRF: {val:.0f} ({direction})")
 
     @Slot(float)
     def _on_vol_knob_changed(self, val: float):
@@ -7358,8 +8023,45 @@ class OpenCodecMaster(QMainWindow):
 
     # ── Environment Probe ──
 
+    # Sentinel for "delete this key when the flags exist" — distinct
+    # from every legit flag value (False, "", 0 must all survive).
+    _FLAG_UNSET = object()
+
+    def _set_cli_flag(self, key: str, value) -> None:
+        """Record a CLI override for env.av1an_flags (launch-time safe).
+
+        The probe has not run when launch_gui() executes, so overrides
+        cannot touch a live EnvProbe yet. They land in the pending
+        store; _probe_and_init flushes them into the real flags right
+        after the probe finishes. Later calls overwrite earlier ones —
+        the last CLI decision wins, exactly as if the writes had been
+        direct.
+        """
+        self._pending_av1an_flags[key] = value
+
+    def _clear_cli_flag(self, key: str) -> None:
+        """Record a CLI override that REMOVES a probe-set flag
+        (e.g. ``--chunk-method auto`` clearing the probe's
+        ``chunk_method_override``)."""
+        self._pending_av1an_flags[key] = self._FLAG_UNSET
+
+    def _flush_cli_flags(self) -> None:
+        """Apply pending CLI overrides onto the freshly probed env."""
+        flags = self.env.av1an_flags
+        for key, value in self._pending_av1an_flags.items():
+            if value is self._FLAG_UNSET:
+                flags.pop(key, None)
+            else:
+                flags[key] = value
+        self._pending_av1an_flags.clear()
+
     def _probe_and_init(self):
         self.env = probe_environment()
+        # CLI overrides (launch_gui) were recorded before this probe
+        # existed — apply them to the live flags before anything reads
+        # them. Runs even on probe errors: use_av1an/verbose/engine
+        # remain meaningful for the failed-probe session too.
+        self._flush_cli_flags()
 
         # --- Distro banner ---
         distro = self.env.distro
@@ -7419,56 +8121,44 @@ class OpenCodecMaster(QMainWindow):
         # --- Disable unavailable codec options in UI ---
         self._disable_unavailable_codecs()
 
-        # v4.1.0: show the intelligent worker-count math in the env-probe
-        # banner so the user can verify the thread budget before clicking
-        # START. The same math runs again in EncoderWorker.run() to set
-        # the actual values used per-encode.
+        worker_count = max(1, self.env.cpu.physical_cores - 1)
         cpu = self.env.cpu
-        # Read --max-workers / --threads-per-worker overrides from
-        # env.av1an_flags (set by cli.main before launch_gui runs).
-        cli_max_workers = (
-            self.env.av1an_flags.get("max_workers")
-            if isinstance(self.env.av1an_flags.get("max_workers"), int)
-            else None
-        )
-        cli_tpw = (
-            self.env.av1an_flags.get("threads_per_worker")
-            if isinstance(self.env.av1an_flags.get("threads_per_worker"), int)
-            else None
-        )
-        wc, tpw = _compute_intelligent_worker_count_for(
-            self.env, max_workers=cli_max_workers,
-            threads_per_worker_override=cli_tpw,
-        )
-        active = wc * tpw
-        reserved = max(0, cpu.logical_threads - active)
         self._log(
-            f"Chunk-parallel mode: {wc} workers × {tpw} threads = {active} active "
+            f"Chunk-parallel mode: {worker_count} av1an workers "
             f"({cpu.physical_cores} physical cores, {cpu.logical_threads} logical, "
-            f"{cpu.threads_per_core}T/core — {reserved} reserved for OS/UI)"
+            f"{cpu.threads_per_core}T/core)"
         )
 
         self.btn_run.setEnabled(True)
         self.btn_run.setText("START PROCESSING")
         self.btn_rebuild.setEnabled(True)  # available after successful probe
-        vs_info = f" | VS{self.env.vs_version}" if self.env.vs_version else ""
-        # Show ffmpeg video encoder availability (for fallback)
-        fb_encs = []
-        for vc in VIDEO_CODECS:
-            lib_key = ffmpeg_lib_key_for(vc.ffmpeg_encoder)  # v3: OTC-007
-            if self.env.ffmpeg_libs.get(lib_key, False):
-                fb_encs.append(vc.ffmpeg_encoder)
-        fb_info = f" | ffmpeg-fb:{'+'.join(fb_encs)}" if fb_encs else ""
-        self.status_label.setText(
-            f"{distro.name} | {cpu.physical_cores}C/{cpu.logical_threads}T | "
-            f"av1an v{self.env.av1an_version or '?'} | ffmpeg v{self.env.ffmpeg_version or '?'}{vs_info}{fb_info}"
-        )
+        self.status_label.setText(self._status_summary(self.env))
 
         # --- License attribution banner (shown once after successful probe) ---
         # POSIX-friendly: log plain text, no escape codes, no decorative box chars
         # that might confuse terminals. Each tool is named with its SPDX id so
         # the user can audit obligations at a glance.
         self._show_license_banner()
+
+    @staticmethod
+    def _status_summary(env) -> str:
+        """One-line post-probe status summary (distro | CPU | tool versions).
+
+        SEI CERT MSC04-C: the summary is composed here and only here —
+        the probe path and the post-rebuild path render identical bars.
+        """
+        fb_encs = [
+            vc.ffmpeg_encoder for vc in VIDEO_CODECS
+            if env.ffmpeg_libs.get(ffmpeg_lib_key_for(vc.ffmpeg_encoder), False)
+        ]
+        fb_info = f" | ffmpeg-fb:{'+'.join(fb_encs)}" if fb_encs else ""
+        vs_info = f" | VS{env.vs_version}" if env.vs_version else ""
+        cpu = env.cpu
+        return (
+            f"{env.distro.name} | {cpu.physical_cores}C/{cpu.logical_threads}T | "
+            f"av1an v{env.av1an_version or '?'} | "
+            f"ffmpeg v{env.ffmpeg_version or '?'}{vs_info}{fb_info}"
+        )
 
     def _show_license_banner(self) -> None:
         """Log the active-component license summary once at startup.
@@ -7515,56 +8205,68 @@ class OpenCodecMaster(QMainWindow):
         self._log(f"LICENSES: {license_banner_short(notices)}")
 
     def _disable_unavailable_codecs(self):
-        """Grey out AUDIO codec combos whose FFmpeg library is missing.
+        """Grey out combo entries whose FFmpeg library is missing.
 
-        Video codecs are NOT disabled here because av1an uses its own
-        encoder binaries (svt_av1, vpx, x265) — it does not rely on
-        ffmpeg's encoder list for video.
+        Scope rules (profiles are the source of truth — SEI CERT
+        MSC04-C/STR09-C; the encoder each entry needs is read from the
+        profile's own field, never from a parallel table):
 
-        v3 (OTC-012, SEI CERT STR09-C + MSC04-C): each AudioProfile now
-        carries its ffmpeg encoder name as the `ffmpeg_encoder_name`
-        field (e.g. "libopus"). We look up that name in env.ffmpeg_libs
-        directly. This replaces the v2 approach of indexing into
-        `params[1]`, which assumed a fixed params layout and would
-        silently break if a profile ever used a different argument order.
+        - AUDIO entries depend on their ``ffmpeg_encoder_name`` — every
+          audio encode goes through ffmpeg.
+        - VIDEO entries are disabled ONLY for ``ffmpeg_only`` families
+          (Theora). The av1an-driven families (AV1/VP9/x265) keep their
+          entries regardless of ffmpeg's encoder list because av1an
+          invokes the encoder binaries directly; a missing ffmpeg lib
+          merely removes the fallback there.
 
-        SEI CERT MSC04-C spirit: the source of truth for which library
-        each profile needs is the profile itself, not a parallel table.
+        One table drives both combos: rows are assembled by
+        comprehension, applied by a single pass — no per-combo branching
+        (step-down logic: assemble purely, apply once).
         """
         libs = self.env.ffmpeg_libs
 
-        for idx, profile in enumerate(AUDIO_PROFILES):
-            if idx >= self.audio_combo.count():
-                break  # combo not yet populated, defensive
+        rows = (
+            (self.audio_combo, [
+                (idx, ap.ffmpeg_encoder_name,
+                 "Use Rebuild from Git > ffmpeg + IAMF to enable.")
+                for idx, ap in enumerate(AUDIO_PROFILES)
+                if ap.ffmpeg_encoder_name
+            ]),
+            (self.codec_combo, [
+                (idx, ffmpeg_lib_key_for(vc.ffmpeg_encoder),
+                 f"This codec is ffmpeg-only — install a ffmpeg build "
+                 f"with {vc.ffmpeg_encoder} support.")
+                for idx, vc in enumerate(VIDEO_CODECS)
+                if vc.ffmpeg_only
+            ]),
+        )
 
-            # v3: use the dedicated field instead of indexing into params.
-            lib_name = profile.ffmpeg_encoder_name
-            if not lib_name:
-                continue  # passthrough profile, no encoder dependency
-            if not libs.get(lib_name, False):
-                item = self.audio_combo.model().item(idx)
+        for combo, entries in rows:
+            for idx, lib_name, remedy in entries:
+                if idx >= combo.count() or libs.get(lib_name, False):
+                    continue  # not populated yet, or the library exists
+                item = combo.model().item(idx)
                 if item is not None:
                     item.setEnabled(False)
                     item.setToolTip(
-                        f"DISABLED: FFmpeg missing {lib_name} encoder. "
-                        f"Use Rebuild from Git > ffmpeg + IAMF to enable."
+                        f"DISABLED: FFmpeg missing {lib_name} encoder. {remedy}"
                     )
-                # If the currently-selected item is the one we disabled,
-                # fall back to the first enabled entry.
-                if self.audio_combo.currentIndex() == idx:
-                    self.audio_combo.setCurrentIndex(0)
+                # A disabled selection falls back to the first entry.
+                if combo.currentIndex() == idx:
+                    combo.setCurrentIndex(0)
 
     # ── Process Control ──
 
     def _parse_extensions(self) -> set[str]:
-        raw = self.ext_edit.text()
-        exts = set()
-        for part in raw.split(","):
-            part = part.strip().lower()
-            if not part.startswith("."):
-                part = "." + part
-            if part:
-                exts.add(part)
+        """Parse the FILTER field into a normalized extension set.
+
+        Empty parts (trailing/doubled commas) drop out before the dot
+        prefix is applied, so they can never contribute a bare ".".
+        Empty RESULT falls back to the default set — the filter is never
+        allowed to select nothing.
+        """
+        parts = (p.strip().lower() for p in self.ext_edit.text().split(","))
+        exts = {p if p.startswith(".") else f".{p}" for p in parts if p}
         return exts or DEFAULT_INPUT_EXTENSIONS
 
     @Slot()
@@ -7617,12 +8319,31 @@ class OpenCodecMaster(QMainWindow):
                     return
 
         # ── v4.2.0: av1an is opt-in. Default is ffmpeg-only. ──
-        # v4.4.3: flag can come from CLI (--use-av1an) OR UI toggle.
+        # The av1an chunk-parallel path was too fragile across distros
+        # (y4m pipe breaks, SvtAv1EncApp CLI quirks, VapourSynth plugin
+        # issues, output buffering making it look hung). ffmpeg's
+        # libsvtav1 is invoked as a library, accepts -threads correctly,
+        # doesn't need VapourSynth, and produces immediate progress.
+        # v4.4.3: the flag can come from the CLI (--use-av1an) OR from
+        # the UI toggle (self.av1an_check). UI toggle takes precedence
+        # so the user can flip it without restarting.
         cli_use_av1an = bool(self.env.av1an_flags.get("use_av1an", False))
         ui_use_av1an = (
             hasattr(self, "av1an_check") and self.av1an_check.isChecked()
         )
         use_av1an = ui_use_av1an or cli_use_av1an
+
+        # v4.9.0: ffmpeg-only codec families (Theora) have no av1an
+        # encoder — force the reliable ffmpeg path regardless of how the
+        # user asked for chunk-parallel, and say so in the log.
+        _codec_idx_pre = self.codec_combo.currentIndex()
+        if (use_av1an and 0 <= _codec_idx_pre < len(VIDEO_CODECS)
+                and VIDEO_CODECS[_codec_idx_pre].ffmpeg_only):
+            use_av1an = False
+            self._log(
+                f"av1an: {VIDEO_CODECS[_codec_idx_pre].label} is ffmpeg-only "
+                f"(no av1an encoder) — chunk-parallel disabled for this run."
+            )
 
         # ── Pre-flight: av1an VSScript smoke test (main thread — can show dialogs) ──
         use_ffmpeg_fallback = False
@@ -7700,8 +8421,12 @@ class OpenCodecMaster(QMainWindow):
                     self._log("  ABORT: invalid codec selection.")
                     return
         elif not use_av1an:
-            # v4.4.3: default path — skip av1an entirely, use ffmpeg.
-            self._log("Encode mode: ffmpeg-only (default). Toggle 'av1an (chunk-parallel)' to enable av1an.")
+            # v4.2.0: default path — skip av1an entirely, use ffmpeg.
+            # This is the reliable path that works on any distro with
+            # ffmpeg + libsvtav1/libvpx/libx265 installed. No VapourSynth
+            # dependency, no chunk-method selection, no SvtAv1EncApp CLI
+            # quirks. Single-pass ffmpeg per file.
+            self._log("Encode mode: ffmpeg-only (default). Pass --use-av1an for chunk-parallel.")
             use_ffmpeg_fallback = True
 
         codec_idx = self.codec_combo.currentIndex()
@@ -7717,16 +8442,17 @@ class OpenCodecMaster(QMainWindow):
             self.codec_combo.blockSignals(False)
 
         selected_codec = VIDEO_CODECS[codec_idx]
-        self._log(f"Codec: {selected_codec.label} (av1an encoder: {selected_codec.av1an_encoder})")
+        _enc_note = selected_codec.av1an_encoder or "none — ffmpeg-only codec"
+        self._log(f"Codec: {selected_codec.label} (av1an encoder: {_enc_note})")
 
         # v4.6.0: read the ENGINE selector and surface the resolved engine
         # before the queue starts. The worker re-resolves against the same
         # probe data; this line tells the user what is about to happen.
         engine_sel = ("auto", "gpu", "cpu", "hybrid")[self.engine_combo.currentIndex()] \
-
+            if hasattr(self, "engine_combo") else "auto"
         if hasattr(self, "engine_combo"):
-            # Always write UI state so the worker's env fallback stays in
-            # sync when the user flips the combo between runs.
+            # Always write UI state (CLI --engine pre-selects the combo;
+            # unchecking round-trips the same way as the other toggles).
             self.env.av1an_flags["engine"] = engine_sel
         gpu_preview, gpu_api = resolve_gpu_encoder(engine_sel, selected_codec, self.env)
         if gpu_preview:
@@ -7736,7 +8462,20 @@ class OpenCodecMaster(QMainWindow):
             self._log(f"Engine: GPU requested but {gpu_enc} unavailable — will use CPU.")
         elif engine_sel == "hybrid":
             self._log("Engine: hybrid — GPU lane + CPU lane concurrently (splits the queue by size).")
+        else:
+            self._log("Engine: CPU (software encoders)")
 
+        # v4.4.4: read the inline-scale checkbox into env.av1an_flags so
+        # EncoderWorker.__init__'s fallback path picks it up (matches the
+        # pattern used by --use-av1an, --verbose, --skip-existing, etc.).
+        # Always write the UI state — this lets the user override a CLI
+        # --inline-scale by unchecking the box. The CLI flag pre-checks
+        # the box in launch_gui(), so the round-trip is consistent:
+        #   CLI --inline-scale → checkbox pre-checked → re-read as True.
+        if hasattr(self, "inline_scale_check"):
+            self.env.av1an_flags["inline_scale"] = self.inline_scale_check.isChecked()
+            if self.inline_scale_check.isChecked():
+                self._log("Inline scale: enabled (no intermediate file for scaling).")
 
         # v4.7.0: kwargs shared by every lane of the queue (single
         # worker, or the GPU + CPU lanes in hybrid mode).
@@ -7839,6 +8578,7 @@ class OpenCodecMaster(QMainWindow):
         """
         import copy as _copy
         import dataclasses as _dc
+
 
         gpu_enc, _gpu_api = resolve_gpu_encoder("gpu", common["video_codec"], self.env)
         if not gpu_enc:
@@ -8023,7 +8763,6 @@ class OpenCodecMaster(QMainWindow):
             build_ffmpeg_iamf=build_ffmpeg_iamf,
             gpu_profile_key=self.env.av1an_flags.get("gpu_profile", "auto"),
         )
-
         self._build_worker.log_msg.connect(self._log)
         self._build_worker.build_done.connect(self._on_build_done)
         self._build_worker.start()
@@ -8092,20 +8831,8 @@ class OpenCodecMaster(QMainWindow):
                     self._log(f"WARNING: Build completed but smoke test still fails: {detail}")
                     self._log("You may need to log out/in or restart the app for library changes to take effect.")
 
-            # Update status bar
-            distro = self.env.distro
-            cpu = self.env.cpu
-            vs_info = f" | VS{self.env.vs_version}" if self.env.vs_version else ""
-            fb_encs = []
-            for vc in VIDEO_CODECS:
-                lib_key = ffmpeg_lib_key_for(vc.ffmpeg_encoder)  # v3: OTC-007
-                if self.env.ffmpeg_libs.get(lib_key, False):
-                    fb_encs.append(vc.ffmpeg_encoder)
-            fb_info = f" | ffmpeg-fb:{'+'.join(fb_encs)}" if fb_encs else ""
-            self.status_label.setText(
-                f"{distro.name} | {cpu.physical_cores}C/{cpu.logical_threads}T | "
-                f"av1an v{self.env.av1an_version or '?'} | ffmpeg v{self.env.ffmpeg_version or '?'}{vs_info}{fb_info}"
-            )
+            # Update status bar (single source: _status_summary)
+            self.status_label.setText(self._status_summary(self.env))
         else:
             self._log(f"BUILD FAILED: {message}")
             self._log("Try running the build manually in a terminal, or use ffmpeg fallback.")
@@ -8201,9 +8928,598 @@ class OpenCodecMaster(QMainWindow):
 
 
 # ──────────────────────────────────────────────
-#  ENTRY POINT
+#  GUI ENTRY POINT
 # ──────────────────────────────────────────────
 
+def launch_gui(argv: list[str] | None = None, force: bool = False,
+               chunk_method: str | None = None,
+               max_workers: int | None = None,
+               threads_per_worker: int | None = None,
+               use_av1an: bool = False,
+               verbose: bool = False,
+               skip_existing: bool = True,
+               timeout: int = 86400,
+               inline_scale: bool = False,
+               engine: str = "auto",
+               gpu_profile: str = "auto") -> int:
+    """Create the QApplication, show the OpenCodecMaster window, run the Qt event loop.
+
+    This is the GUI entry point invoked by ``cli.main()`` when no
+    ``--version`` / ``--dry-run`` / ``--verify-only`` flag is given,
+    and by ``python -m opentranscode``. Returns the Qt event-loop
+    exit code (0 on clean shutdown).
+
+    v5-01: *force* pre-checks the "Force (skip validation)" checkbox
+    in the UI. This is a convenience for users who want to skip ffprobe
+    validation on launch (e.g. for the rare edge case where ffprobe
+    fails but the file is actually valid). The checkbox can still be
+    toggled manually in the UI.
+
+    v4.0.0: *chunk_method* overrides av1an's chunk-method selection.
+    When not None, the value is written to ``env.av1an_flags[
+    "chunk_method_override"]`` after the environment probe runs.
+    "auto" clears any override the probe set; other values ("select",
+    "hybrid", "ffms2", etc.) force that method. Useful for forcing
+    "select" to avoid the Hybrid chunk method's failure on phone-
+    recorded MP4s with sparse keyframes (the "works up until near the
+    end, never saves chunks into a full file" bug).
+
+    v4.1.0: *max_workers* / *threads_per_worker* override the
+    intelligent worker-count computation in EncoderWorker. When None,
+    EncoderWorker derives them from CPU topology so
+    ``worker_count * threads_per_worker <= logical_threads - 1``
+    (preventing the thread-oversubscription hard-lock on high-core-
+    count machines). When set, the values are stored on
+    ``env.av1an_flags`` and picked up by EncoderWorker.__init__'s
+    fallback path — no ui_window.py code changes needed beyond this
+    launch_gui signature.
+
+    v4.2.0: *use_av1an* opts INTO the av1an chunk-parallel path. The
+    default is False (ffmpeg-only), which is more reliable across
+    distros. av1an was too fragile: y4m pipe breaks on phone-recorded
+    MP4s, SvtAv1EncApp CLI rejects --threads, VapourSynth plugin
+    issues, output buffering making it look hung. ffmpeg's libsvtav1
+    is invoked as a library, doesn't need VapourSynth, and produces
+    immediate progress output. Pass use_av1an=True only if you have
+    a known-good av1an+VapourSynth setup and want chunk-parallel.
+
+    Equivalent to the v3 ``if __name__ == "__main__":`` block.
+    """
+    app = QApplication(sys.argv if argv is None else argv)
+    window = OpenCodecMaster()
+    if force and hasattr(window, "force_check"):
+        window.force_check.setChecked(True)
+    # v4.0.0: --chunk-method override. The override is recorded into
+    # the window's pending store — the env probe runs ~500ms after the
+    # event loop starts, so there is no live EnvProbe to write to here;
+    # _probe_and_init applies the overrides the moment the probe lands.
+    if chunk_method is not None:
+        if chunk_method == "auto":
+            window._clear_cli_flag("chunk_method_override")
+            window._log(f"CLI override: chunk method = auto (cleared probe setting)")
+        else:
+            window._set_cli_flag("chunk_method_override", chunk_method)
+            window._log(f"CLI override: chunk method = {chunk_method}")
+    # v4.1.0: --max-workers / --threads-per-worker land in the same
+    # pending store (EncoderWorker.__init__ picks them up via its
+    # fallback path). The default (None on both) lets EncoderWorker
+    # auto-compute from CPU topology.
+    if max_workers is not None:
+        window._set_cli_flag("max_workers", int(max_workers))
+        window._log(f"CLI override: max_workers = {max_workers}")
+    if threads_per_worker is not None:
+        window._set_cli_flag("threads_per_worker", int(threads_per_worker))
+        window._log(f"CLI override: threads_per_worker = {threads_per_worker}")
+    # v4.2.0: --use-av1an. The default is False (ffmpeg-only). When
+    # True, the av1an pre-flight + smoke test runs as before. When
+    # False (default), the smoke test is skipped and use_ffmpeg_fallback
+    # is set to True directly, short-circuiting the entire av1an code
+    # path.
+    window._set_cli_flag("use_av1an", bool(use_av1an))
+    if not use_av1an:
+        window._log("Encode mode: ffmpeg-only (default). Use --use-av1an for chunk-parallel.")
+    else:
+        window._log("Encode mode: av1an chunk-parallel (opt-in via --use-av1an).")
+    # v4.2.1: --verbose. Default False = quiet log (per-file
+    # success/fail + final summary). True = full tech detail (CMD:,
+    # live tail, DIAGNOSIS blocks, etc.).
+    window._set_cli_flag("verbose", bool(verbose))
+    if verbose:
+        window._log("Verbose log: enabled (CMD:, live tail, DIAGNOSIS, etc.).")
+    # v4.3.0: --skip-existing. Default True = skip files whose output
+    # already exists with a matching codec. --force-reencode sets this
+    # to False.
+    window._set_cli_flag("skip_existing", bool(skip_existing))
+    if skip_existing:
+        window._log("Skip-existing: enabled (use --force-reencode to disable).")
+    else:
+        window._log("Skip-existing: disabled (re-encoding all files).")
+    # v4.4.0: --timeout. Default 86400s = 24h.
+    window._set_cli_flag("encode_timeout", int(timeout))
+    if timeout != 86400:
+        window._log(f"Per-file timeout: {timeout}s")
+    # v4.4.4: --inline-scale. Default False (use CRF-16 pre-scale
+    # intermediate, robust). When True, the scale/pad filter chain is
+    # passed directly to av1an via --ffmpeg-filter-args, skipping the
+    # intermediate file entirely. Pre-checks the UI checkbox so the
+    # user sees the state. The user can still toggle the checkbox
+    # manually — the UI value is re-read at encode time in
+    # _start_process.
+    window._set_cli_flag("inline_scale", bool(inline_scale))
+    if inline_scale and hasattr(window, "inline_scale_check"):
+        window.inline_scale_check.setChecked(True)
+        window._log("Inline scale: enabled via --inline-scale (no intermediate for scaling).")
+    # v4.6.0: --engine (auto|gpu|cpu). "auto" (default) uses the NVENC
+    # GPU encoder when the selected codec family has one and the live
+    # encode test passed. Pre-selects the ENGINE combo so the user sees
+    # the state; the combo is re-read at encode time, so the user can
+    # still change it per run.
+    if gpu_profile != "auto":
+        window._set_cli_flag("gpu_profile", gpu_profile)
+        if hasattr(window, "gpu_combo"):
+            _gpu_keys = ["auto"] + [gp.key for gp in GPU_PROFILES]
+            if gpu_profile in _gpu_keys:
+                window.gpu_combo.setCurrentIndex(_gpu_keys.index(gpu_profile))
+        window._log(f"GPU profile: {gpu_profile} (via --gpu-profile).")
+    if engine in ("gpu", "cpu", "hybrid"):
+        window._set_cli_flag("engine", engine)
+        if hasattr(window, "engine_combo"):
+            window.engine_combo.setCurrentIndex(
+                {"gpu": 1, "cpu": 2, "hybrid": 3}[engine]
+            )
+        window._log(f"Engine: {engine.upper()} (via --engine).")
+    else:
+        window._set_cli_flag("engine", "auto")
+        if window.env is None:
+            # Probe has not run yet — the GPU verdict lands in the log
+            # when _probe_and_init completes.
+            window._log("Engine: auto — GPU verdict follows the environment probe.")
+        else:
+            gpu = getattr(window.env, "gpu", None)
+            if gpu is not None and gpu.has_gpu:
+                window._log(
+                    f"Engine: auto — GPU detected ({gpu.name or 'NVIDIA'}), "
+                    f"NVENC ready: {', '.join(gpu.usable_encoders)}."
+                )
+            else:
+                window._log("Engine: auto — no usable GPU encoder, CPU encoders will be used.")
+    window.show()
+    return sys.exit(app.exec())
+
+# ════════════════════════════════════════════════════════════════════════════
+# ═══ cli ═══
+# ════════════════════════════════════════════════════════════════════════════
+"""Command-line interface for opentranscode.
+
+Provides three flags:
+  - ``--version``      — print the package version and exit (0).
+  - ``--dry-run``      — probe the environment, run the av1an VSScript
+    smoke test if av1an is available, print a report, and exit. Does
+    NOT launch the GUI and does NOT encode anything.
+  - ``--verify-only PATH`` — re-verify an existing output file's size,
+    resolution, and duration via ffprobe, without re-encoding.
+
+With no flag, ``main()`` defers to ``ui_window.launch_gui()``.
+
+Heavy imports (``env_probe``, ``ffprobe_utils``, ``ui_window``) are
+deferred into the bodies of ``run_dry_run`` / ``run_verify_only`` /
+the no-flag branch so that ``--version`` does not pull in PySide6.
+"""
+
+
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="opentranscode",
+        description="Open-source batch video transcoder (av1an + ffmpeg)",
+    )
+    parser.add_argument(
+        "--version", action="store_true",
+        help="Print version and exit",
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="Probe environment, run smoke test, print report — but do "
+             "NOT launch GUI or encode anything",
+    )
+    parser.add_argument(
+        "--verify-only", metavar="PATH",
+        help="Re-verify an existing output file (size, resolution, "
+             "duration checks) without re-encoding",
+    )
+    # v5-01: --force pre-checks the "Force (skip validation)" checkbox in
+    # the GUI. This is a convenience flag — the checkbox can also be toggled
+    # manually in the UI.
+    parser.add_argument(
+        "--force", action="store_true",
+        help="Pre-check the 'Force (skip validation)' checkbox in the GUI. "
+             "Skips ffprobe pre-validation and attempts encode even for "
+             "files ffprobe cannot read. WARNING: invalid files will waste "
+             "the full per-file timeout before failing.",
+    )
+    # v4.0.0: --chunk-method overrides av1an's chunk-method selection. Useful
+    # for debugging the "works up until near the end, never saves chunks
+    # into a full file" bug (Hybrid chunk method on phone-recorded MP4s).
+    # When set, the value is written to env.av1an_flags["chunk_method_override"]
+    # before the GUI launches, so every EncoderWorker picks it up.
+    parser.add_argument(
+        "--chunk-method", metavar="METHOD",
+        choices=["auto", "select", "hybrid", "segment", "ffms2",
+                 "lsmash", "bestsource", "dgdecnv"],
+        help="Force av1an to use a specific chunk method. 'select' is the "
+             "most reliable (uses VapourSynth's select() filter) but slowest. "
+             "'hybrid' (av1an's default when no VS plugins) fails on phone-"
+             "recorded MP4s with sparse keyframes. 'ffms2'/'lsmash'/"
+             "'bestsource' require the corresponding VapourSynth plugin. "
+             "'auto' lets av1an decide (default).",
+    )
+    # v4.1.0: intelligent chunking overrides. When neither flag is given,
+    # EncoderWorker computes (worker_count, threads_per_worker) from CPU
+    # topology so worker_count * threads_per_worker <= logical_threads - 1.
+    # This prevents the thread-oversubscription hard-lock that v4.0.0 hit
+    # on high-core-count machines (13 workers × 28 threads = 364 threads
+    # on 28 logical CPUs → kernel scheduler drowns).
+    parser.add_argument(
+        "--max-workers", type=int, metavar="N",
+        help="Cap chunk-parallel worker count (av1an's --workers). When "
+             "omitted, computed from CPU topology (budget // 4 threads per "
+             "worker, capped at physical_cores - 1). Set lower than the "
+             "auto-computed value if the box hard-locks even with the "
+             "thread cap, or higher if you have fast storage and want "
+             "more parallelism. Combine with --threads-per-worker to "
+             "fully override the auto math.",
+    )
+    parser.add_argument(
+        "--threads-per-worker", type=int, metavar="N",
+        help="Per-encoder thread cap (passed to SvtAv1EncApp / vpxenc / "
+             "x265 via --video-params --threads N). When omitted, computed "
+             "as max(1, budget // worker_count). Default behavior caps "
+             "total active threads at logical_threads - 1 (one for OS/UI). "
+             "Set higher if you have few large files and want each chunk "
+             "to use more cores; set to 1 for maximum chunk parallelism "
+             "on memory-bandwidth-bound workloads.",
+    )
+    # v4.2.0: --use-av1an opts INTO the av1an chunk-parallel path. The
+    # default is now ffmpeg-only — av1an was too fragile across distros
+    # (y4m pipe breaks, SvtAv1EncApp CLI quirks like rejecting --threads,
+    # VapourSynth plugin issues, output buffering making it look hung).
+    # ffmpeg's libsvtav1 is invoked as a library, accepts -threads
+    # correctly, doesn't need VapourSynth, and produces immediate progress
+    # output. av1an is still available for users who specifically want
+    # scene-detection-based chunk-parallel encoding.
+    parser.add_argument(
+        "--use-av1an", action="store_true",
+        help="Use av1an chunk-parallel encoding (opt-in). Default is "
+             "ffmpeg-only, which is more reliable across distros. av1an "
+             "requires VapourSynth + source plugins (lsmash/ffms2/"
+             "bestsource) for fast chunk-parallel; without them it "
+             "falls back to the slow 'select' chunk method. Only use "
+             "--use-av1an if you have a working av1an+VapourSynth setup "
+             "and want scene-detection-based chunk-parallel encoding.",
+    )
+    # v4.2.1: --verbose re-enables the tech-detail log output that v4.2.1
+    # suppressed by default. Default is quiet — just per-file success/fail
+    # + final summary. --verbose brings back the CMD: lines, live tail of
+    # av1an/ffmpeg stderr, DIAGNOSIS blocks, resolution map, pre-flight
+    # validation table, and the 30s heartbeat.
+    parser.add_argument(
+        "--verbose", action="store_true",
+        help="Verbose log output. Default is quiet — only per-file "
+             "success/fail + final summary. --verbose brings back the "
+             "CMD: lines, live tail of av1an/ffmpeg stderr (frame= 67 "
+             "fps= 12 ...), DIAGNOSIS blocks, resolution map, pre-flight "
+             "validation table, and the 30s heartbeat.",
+    )
+    # v4.3.0: --skip-existing is the default. When the output file
+    # already exists AND its video+audio codec matches the selected
+    # encoder (verified via ffprobe), the file is skipped instead of
+    # re-encoded. --force-reencode disables this for users who want
+    # to re-encode at a different CRF/preset with the same codec.
+    parser.add_argument(
+        "--skip-existing", dest="skip_existing", action="store_true",
+        default=True,
+        help="Skip files whose output already exists with a matching "
+             "video+audio codec (default). Probes the output with "
+             "ffprobe and compares codec_name against the selected "
+             "encoder. Skipped files are reported in the final summary "
+             "as 'Skipped: N' and do NOT count as success or failure.",
+    )
+    parser.add_argument(
+        "--force-reencode", dest="skip_existing", action="store_false",
+        help="Re-encode every file, even if the output already exists "
+             "with a matching codec. Use this when you want to change "
+             "CRF/preset at the same codec — the skip-existing check "
+             "doesn't verify encoder settings, only the codec itself.",
+    )
+    # v4.4.0: --timeout sets the per-file encode timeout (seconds).
+    # Default 86400s = 24h, up from v4.0.0's 7200s = 2h. A 30GB 1080p
+    # BluRay rip at SVT-AV1 preset 6 takes 4-10 hours; the old 2h
+    # timeout killed massive-file encodes partway through. The STOP
+    # button handles user-initiated aborts; this is just a safety net
+    # for truly wedged processes.
+    parser.add_argument(
+        "--timeout", type=int, metavar="SECONDS", default=86400,
+        help="Per-file encode timeout in seconds (default 86400 = 24h). "
+             "A 30GB BluRay rip at SVT-AV1 preset 6 can take 4-10 hours; "
+             "the old default (7200s = 2h) killed massive-file encodes. "
+             "The STOP button handles user-initiated aborts; this timeout "
+             "is just a safety net for truly wedged processes. Set to 0 "
+             "for no timeout (not recommended — a wedged encode would "
+             "hang the queue forever).",
+    )
+    # v4.4.4: --inline-scale skips the CRF-16 pre-scale intermediate when
+    # a target resolution is selected. Instead, the scale/pad filter chain
+    # is passed directly to av1an via --ffmpeg-filter-args. This eliminates
+    # the 0.5-0.8× source size temp file (a 20GB source produced a 60GB
+    # lossless intermediate under the old CRF-0 code, crashing the encode
+    # with disk-exhaustion errors that presented as "ffmpeg error (rc=234)").
+    # Default OFF — the intermediate path is more robust against av1an/
+    # VapourSynth filter-arg quirks on older builds. Enable when scaling
+    # large files (≥10GB) to avoid wasting disk and an extra encode pass.
+    parser.add_argument(
+        "--inline-scale", action="store_true",
+        help="Skip the CRF-16 pre-scale intermediate. When a target "
+             "resolution is selected, the scale/pad filter chain is "
+             "passed directly to av1an via --ffmpeg-filter-args instead "
+             "of pre-scaling to a temp file. Eliminates the 0.5-0.8x "
+             "source size intermediate (was the cause of mysterious "
+             "'ffmpeg error (rc=234)' failures on 10GB+ sources). "
+             "Default OFF — the intermediate path is more robust on "
+             "older av1an/VapourSynth builds. Enable for large files "
+             "with scaling to save disk + an extra encode pass.",
+    )
+    # v4.6.0: --engine selects the video encode engine. "auto" (default)
+    # uses the NVENC hardware encoder for the selected codec family when
+    # the environment probe's live encode test proved it works; "gpu"
+    # forces NVENC (falls back to CPU with a log line); "cpu" forces the
+    # software encoders. The GPU path runs via single-pass ffmpeg —
+    # av1an cannot drive NVENC.
+    parser.add_argument(
+        "--engine", choices=["auto", "gpu", "cpu", "hybrid"], default="auto",
+        help="Video encode engine (default: auto). 'auto' uses the NVENC "
+             "GPU encoder (hevc_nvenc / av1_nvenc) when the selected "
+             "codec family has one and a live encode test proved it "
+             "works; falls back to CPU otherwise. 'gpu' forces NVENC. "
+             "'cpu' forces the software encoders (SVT-AV1 / VP9 / "
+             "x265). 'hybrid' splits the queue between a GPU lane and a "
+             "CPU lane running CONCURRENTLY (balanced by file size, CPU "
+             "lane budget reduced by the GPU lane's reserve) — with "
+             "--use-av1an the CPU lane uses chunk-parallel, so NVENC + "
+             "chunk workers + software all run at once. Needs 2+ "
+             "encodable files and a functional GPU encoder; falls back "
+             "to CPU otherwise. GPU encodes run via single-pass ffmpeg "
+             "— av1an never drives NVENC.",
+    )
+    # v4.8.0: force a GPU capability profile (see gpu_profiles.py for
+    # the combined generation entries). "auto" matches the detected card.
+    parser.add_argument(
+        "--gpu-profile", default="auto",
+        choices=["auto"] + [gp.key for gp in GPU_PROFILES],
+        help="GPU capability profile (default: auto-detect from the "
+             "installed card). Combined generation entries — e.g. "
+             "nv-pascal covers the whole GTX 10-series + Tesla P40/P4/"
+             "P100; nv-ada covers RTX 40/50. Forcing a profile extends "
+             "the rebuild-from-git dependency tree with that GPU's "
+             "packages. 'cpu' = ignore hardware.",
+    )
+    return parser
+
+
+def run_dry_run(
+    chunk_method: str | None = None,
+    max_workers: int | None = None,
+    threads_per_worker: int | None = None,
+) -> int:
+    """Run the dry-run: probe env + smoke test, print report, return exit code."""
+    # Deferred imports so --version never pulls in PySide6 or runs the
+    # environment probe.
+
+    print(f"opentranscode {__version__} — dry-run environment probe")
+    print("=" * 60)
+
+    env = probe_environment()
+
+    # v4.0.0: --chunk-method CLI override takes precedence over the
+    # env_probe auto-detection. "auto" means "let av1an decide" (clears
+    # any override the probe set).
+    cli_chunk_method_note = ""
+    if chunk_method is not None:
+        if chunk_method == "auto":
+            env.av1an_flags.pop("chunk_method_override", None)
+            cli_chunk_method_note = " (CLI: auto — cleared probe setting)"
+        else:
+            env.av1an_flags["chunk_method_override"] = chunk_method
+            cli_chunk_method_note = f" (CLI: {chunk_method})"
+
+    # v4.1.0: --max-workers / --threads-per-worker are stored on
+    # env.av1an_flags so EncoderWorker picks them up via __init__'s
+    # fallback path (no ui_window.py code changes needed).
+    if max_workers is not None:
+        env.av1an_flags["max_workers"] = max_workers
+    if threads_per_worker is not None:
+        env.av1an_flags["threads_per_worker"] = threads_per_worker
+
+    print(f"Distro:        {env.distro.name} (family={env.distro.family}, "
+          f"v{env.distro.version_id})")
+    print(f"CPU:           {env.cpu.model_name} — "
+          f"{env.cpu.physical_cores} physical / {env.cpu.logical_threads} logical")
+    print(f"av1an:         {env.av1an_path or 'NOT FOUND'}"
+          + (f" (v{env.av1an_version})" if env.av1an_version else ""))
+    print(f"ffmpeg:        {env.ffmpeg_path or 'NOT FOUND'}"
+          + (f" (v{env.ffmpeg_version})" if env.ffmpeg_version else ""))
+    print(f"ffprobe:       {env.ffprobe_path or 'NOT FOUND'}")
+    print(f"VapourSynth:   {env.vs_version or 'NOT FOUND'}"
+          + (f" ({env.vs_script_lib})" if env.vs_script_lib else ""))
+    # v4.0.0: show VS source plugins + effective chunk method
+    vs_plugins = env.av1an_flags.get("vs_plugins", [])
+    if vs_plugins:
+        print(f"VS plugins:    {', '.join(vs_plugins)}")
+    else:
+        print(f"VS plugins:    (none — Hybrid chunk method will fail on "
+              f"phone-recorded MP4s)")
+    effective_cm = env.av1an_flags.get("chunk_method_override")
+    print(f"Chunk method:  {effective_cm or 'auto (av1an decides)'}{cli_chunk_method_note}")
+
+    # v4.6.0: GPU/NVENC probe result (live encode test, not just the
+    # compiled-in encoder list).
+    gpu = getattr(env, "gpu", None)
+    if gpu is None:
+        print("GPU:           (probe unavailable)")
+    elif gpu.has_gpu:
+        print(f"GPU:           {gpu.name or 'NVIDIA'} — NVENC ready: "
+              f"{', '.join(gpu.usable_encoders)}")
+    elif any(gpu.encoders.values()):
+        present = [e for e in ("av1_nvenc", "hevc_nvenc", "h264_nvenc")
+                   if gpu.encoders.get(e)]
+        print(f"GPU:           {', '.join(present)} present but NOT usable — "
+              f"{gpu.first_failure_detail or 'smoke test failed'}")
+    else:
+        print("GPU:           none (CPU encoding)")
+
+    # v4.1.0: show intelligent worker math so the user can verify the
+    # chunk-parallel thread budget before launching a real encode.
+    # We instantiate EncoderWorker without starting the QThread to read
+    # the computed values — __init__ doesn't touch Qt, only sets attrs.
+    try:
+        from pathlib import Path
+        # Use a stub in_dir/out_dir — run() is never called, only the
+        # _compute_intelligent_worker_count method is invoked.
+        probe_worker = EncoderWorker(
+            in_dir=Path("/tmp"),
+            out_dir=Path("/tmp"),
+            video_codec=VIDEO_CODECS[0],
+            audio_profile=AUDIO_PROFILES[0],
+            container=CONTAINER_PROFILES[0],
+            crf=30,
+            preset_label="Medium (6)",
+            delete_source=False,
+            env=env,
+            extensions={".mkv"},
+            resolution=RESOLUTION_PRESETS[0],
+            max_workers=max_workers,
+            threads_per_worker=threads_per_worker,
+        )
+        wc, tpw = probe_worker._compute_intelligent_worker_count()
+        active = wc * tpw
+        reserved = max(0, env.cpu.logical_threads - active)
+        overrides = []
+        if max_workers is not None:
+            overrides.append(f"--max-workers={max_workers}")
+        if threads_per_worker is not None:
+            overrides.append(f"--threads-per-worker={threads_per_worker}")
+        override_note = f" (overrides: {', '.join(overrides)})" if overrides else " (auto)"
+        print(f"Workers:       {wc} workers × {tpw} threads = {active} active"
+              f" — {reserved} reserved for OS/UI{override_note}")
+    except Exception as e:
+        # Don't fail the dry-run if the worker probe hits an edge case.
+        print(f"Workers:       (could not compute: {e})")
+
+    print("ffmpeg libs:   " + ", ".join(
+        f"{k}={'yes' if v else 'no'}" for k, v in sorted(env.ffmpeg_libs.items())
+    ))
+    if env.errors:
+        print("\nERRORS:")
+        for e in env.errors:
+            print(f"  - {e}")
+    if env.warnings:
+        print("\nWARNINGS:")
+        for w in env.warnings:
+            print(f"  - {w}")
+
+    # Smoke test only if av1an + ffmpeg are both present.
+    if env.av1an_path and env.ffmpeg_path:
+        print("\n--- av1an VSScript smoke test ---")
+        svt_name = (env.av1an_flags or {}).get("svt_name", "svt_av1")
+        ok, detail = _av1an_vsscript_smoke_test(
+            env.av1an_path, env.ffmpeg_path, env.av1an_flags, svt_name,
+        )
+        print(f"  result: {'OK' if ok else 'FAIL'}")
+        print(f"  detail: {detail}")
+        if not ok:
+            print("\nDry-run complete — smoke test FAILED.")
+            return 1
+    else:
+        print("\nSmoke test skipped (av1an or ffmpeg not found).")
+
+    print("\nDry-run complete.")
+    return 0 if not env.errors else 1
+
+
+def run_verify_only(path: str) -> int:
+    """Re-verify an existing output file via ffprobe (no re-encode)."""
+    import os
+
+
+    target = Path(path)
+    if not target.is_file():
+        print(f"verify-only: file not found: {target}", file=sys.stderr)
+        return 1
+
+    ffprobe_bin = os.environ.get("FFPROBE_BIN", "ffprobe")
+    info = ffprobe_validate(target, ffprobe_bin)
+    if info is None:
+        print(f"verify-only: ffprobe could not read {target}", file=sys.stderr)
+        return 1
+
+    size = target.stat().st_size
+    duration = ffprobe_duration(target, ffprobe_bin)
+    streams = info.get("streams", [])
+    vstream = next((s for s in streams if s.get("codec_type") == "video"), {})
+    width = vstream.get("width", "?")
+    height = vstream.get("height", "?")
+
+    print(f"file:      {target}")
+    print(f"size:      {size} bytes ({size / 1024 / 1024:.2f} MiB)")
+    print(f"duration:  {duration if duration is not None else '?'} s"
+          if duration is not None else "duration:  ?")
+    print(f"resolution: {width}x{height}")
+    print("\nverify-only: OK" if size > 0 else "\nverify-only: FAIL (empty file)")
+    return 0 if size > 0 else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point. Returns the process exit code."""
+    args = build_parser().parse_args(argv)
+    if args.version:
+        print(f"opentranscode {__version__}")
+        return 0
+    if args.dry_run:
+        return run_dry_run(
+            chunk_method=args.chunk_method,
+            max_workers=args.max_workers,
+            threads_per_worker=args.threads_per_worker,
+        )
+    if args.verify_only:
+        return run_verify_only(args.verify_only)
+    # No flag (or --force) — launch GUI. --force pre-checks the Force
+    # checkbox; the user can still toggle it in the UI.
+    # v4.0.0: --chunk-method sets env.av1an_flags["chunk_method_override"]
+    # before the GUI launches so every EncoderWorker picks it up.
+    # v4.1.0: --max-workers / --threads-per-worker do the same — stored
+    # on env.av1an_flags and picked up by EncoderWorker.__init__'s
+    # fallback path (no ui_window.py changes needed).
+    return launch_gui(
+        force=args.force,
+        chunk_method=args.chunk_method,
+        max_workers=args.max_workers,
+        threads_per_worker=args.threads_per_worker,
+        use_av1an=args.use_av1an,
+        verbose=args.verbose,
+        skip_existing=args.skip_existing,
+        timeout=args.timeout,
+        inline_scale=args.inline_scale,
+        engine=args.engine,
+        gpu_profile=args.gpu_profile,
+    )
+
+
+# ── Entry point ──
+# The original 4.8.1 launcher entry: open the GUI directly. No CLI
+# parsing here — flags (--version/--dry-run/--engine/...) belong to the
+# package path (`python -m opentranscode`, installed command). CLI args
+# passed to this script are ignored, exactly as before.
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     window = OpenCodecMaster()

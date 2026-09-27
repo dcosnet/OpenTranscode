@@ -3,13 +3,13 @@ Shared pytest fixtures and PySide6 stubs for the OpenTranscode test suite.
 
 Why this file exists
 --------------------
-The ``open-transcode.py`` launcher script is a PySide6 GUI that imports
-``PySide6.QtWidgets`` / ``QtCore`` / ``QtGui`` at module load time. The
-non-UI unit tests in this suite (smoke test, encoder pipeline, audio
-loudnorm, subtitle mux, stop-button, concurrent workers) only need the
-*non-Qt* logic (dataclasses, free functions, and the non-Qt methods of
-``EncoderWorker``). They should run on any CI worker — even one without a
-real PySide6 install.
+``open-transcode.py`` is the single-file application (a PySide6 GUI)
+that imports ``PySide6.QtWidgets`` / ``QtCore`` / ``QtGui`` at module
+load time. The non-UI unit tests in this suite (smoke test, encoder
+pipeline, audio loudnorm, subtitle mux, stop-button, concurrent
+workers) only need the *non-Qt* logic (dataclasses, free functions,
+and the non-Qt methods of ``EncoderWorker``). They should run on any
+CI worker — even one without a real PySide6 install.
 
 To make that possible, this conftest installs *stub* PySide6 modules in
 ``sys.modules`` BEFORE the open-transcode module is loaded, but only when a real PySide6
@@ -160,24 +160,37 @@ if not _REAL_PYSIDE6_AVAILABLE:
 
 OPENTRANSCODE_SCRIPT_PATH = Path(__file__).resolve().parent.parent / "open-transcode.py"
 
+_PROGRAM_MODULE = "open_transcode"
 
-@pytest.fixture(scope="session")
-def opentranscode_module():
-    """Load ``open-transcode.py`` as a Python module.
 
-    The filename contains a dash (illegal in Python identifiers), so we
-    use ``importlib.util.spec_from_file_location``. The module is loaded
-    once per test session (scope="session") and cached here.
+def load_program_module():
+    """Load ``open-transcode.py`` (the single program module) exactly once.
+
+    The filename contains a dash (illegal in Python identifiers), so the
+    module is exec'd via ``importlib.util.spec_from_file_location`` and
+    registered in ``sys.modules`` under ``open_transcode``. The session
+    fixture and any direct ``load_program_module()`` caller therefore
+    share ONE module instance — classes, tables and sentinels compare
+    by identity across every test file.
     """
+    if _PROGRAM_MODULE in sys.modules:
+        return sys.modules[_PROGRAM_MODULE]
     if not OPENTRANSCODE_SCRIPT_PATH.is_file():
         pytest.skip(f"open-transcode.py not found at {OPENTRANSCODE_SCRIPT_PATH}")
     spec = importlib.util.spec_from_file_location(
-        "open_transcode", str(OPENTRANSCODE_SCRIPT_PATH)
+        _PROGRAM_MODULE, str(OPENTRANSCODE_SCRIPT_PATH)
     )
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[_PROGRAM_MODULE] = mod
     spec.loader.exec_module(mod)
     return mod
+
+
+@pytest.fixture(scope="session")
+def opentranscode_module():
+    """The single program module (see ``load_program_module``)."""
+    return load_program_module()
 
 
 # ─────────────────────────────────────────────────────────────────────────────

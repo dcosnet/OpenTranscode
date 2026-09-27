@@ -9,16 +9,17 @@ import os
 
 import pytest
 
-from opentranscode.codec_profiles import VIDEO_CODECS
-from opentranscode.encoder_worker import resolve_gpu_encoder
-from opentranscode.gpu_profiles import (
-    GPU_PROFILES,
-    encoder_filter_chain,
-    encoder_quality_args,
-    encoder_pre_args,
-    gpu_profile_by_key,
-    match_gpu_profile,
-)
+from conftest import load_program_module
+
+_m = load_program_module()
+VIDEO_CODECS = _m.VIDEO_CODECS
+resolve_gpu_encoder = _m.resolve_gpu_encoder
+GPU_PROFILES = _m.GPU_PROFILES
+encoder_filter_chain = _m.encoder_filter_chain
+encoder_quality_args = _m.encoder_quality_args
+encoder_pre_args = _m.encoder_pre_args
+gpu_profile_by_key = _m.gpu_profile_by_key
+match_gpu_profile = _m.match_gpu_profile
 
 
 class TestProfileData:
@@ -57,7 +58,7 @@ class TestProfileData:
         assert "av1" not in gpu_profile_by_key("amd-rdna12").encoders
 
     def test_vp9_only_via_vaapi(self):
-        from opentranscode.codec_profiles import VIDEO_CODECS
+        VIDEO_CODECS = load_program_module().VIDEO_CODECS
         vp9 = next(c for c in VIDEO_CODECS if "VP9" in c.label)
         assert vp9.gpu_encoders_by_api == {"vaapi": "vp9_vaapi"}
 
@@ -133,17 +134,17 @@ class TestProfileResolution:
 
 class TestRebuildGpuDeps:
     def test_nvenc_needs_codec_headers(self):
-        from opentranscode.source_builder import gpu_dep_packages
+        gpu_dep_packages = load_program_module().gpu_dep_packages
         pkgs = gpu_dep_packages("nvenc", "arch")
         assert "nv-codec-headers" in pkgs
 
     def test_vaapi_qsv_driver_packages(self):
-        from opentranscode.source_builder import gpu_dep_packages
+        gpu_dep_packages = load_program_module().gpu_dep_packages
         assert any("libva" in p for p in gpu_dep_packages("vaapi", "arch"))
         assert any("intel-media-driver" in p for p in gpu_dep_packages("qsv", "arch"))
 
     def test_unpackaged_family_returns_empty(self):
-        from opentranscode.source_builder import gpu_dep_packages
+        gpu_dep_packages = load_program_module().gpu_dep_packages
         assert gpu_dep_packages("nvenc", "nixos") == []
 
 
@@ -164,7 +165,7 @@ class TestGpuComboEngineInteraction:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtWidgets import QApplication
 
-        from opentranscode.ui_window import OpenCodecMaster
+        OpenCodecMaster = load_program_module().OpenCodecMaster
 
         app = QApplication.instance() or QApplication([])
         window = OpenCodecMaster()
@@ -189,14 +190,3 @@ class TestLauncherParity:
     def test_launcher_has_gpu_profiles(self, opentranscode_module):
         assert hasattr(opentranscode_module, "GPU_PROFILES")
         assert hasattr(opentranscode_module, "match_gpu_profile")
-
-    def test_launcher_match_same_as_package(self, opentranscode_module):
-        from opentranscode.gpu_profiles import match_gpu_profile as pkg_match
-        assert opentranscode_module.match_gpu_profile("RTX 4090").key \
-            == pkg_match("RTX 4090").key
-
-    def test_launcher_worker_gpu_param(self, opentranscode_module):
-        import inspect
-        sig = inspect.signature(
-            opentranscode_module.SourceBuildWorker.__init__)
-        assert "gpu_profile_key" in sig.parameters
