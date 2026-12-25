@@ -17,7 +17,7 @@ Author: Jeremy Anderson — https://dcos.net — info@dcos.net
 License: AGPL-3.0
 """
 
-__version__ = "4.11.0"
+__version__ = "4.14.2"
 __author__ = "Jeremy Anderson"
 __website__ = "https://dcos.net"
 __email__ = "info@dcos.net"
@@ -25,8 +25,9 @@ __license__ = "AGPL-3.0"
 
 import argparse
 from collections.abc import Callable
+import copy
 import ctypes
-from dataclasses import dataclass
+import dataclasses
 from dataclasses import dataclass, field
 import hashlib
 import io
@@ -45,21 +46,19 @@ import tempfile
 import threading
 import time
 
-from PySide6.QtCore import QThread, Signal
-from PySide6.QtCore import Qt, QTimer, Slot
-from PySide6.QtCore import Qt, Signal, QPointF, QRectF
+from PySide6.QtCore import (
+    QThread, Signal, Qt, QTimer, Slot, QPointF, QRectF,
+)
 from PySide6.QtGui import (
-    QFont, QColor, QPainter, QPen, QBrush,
+    QFont, QColor, QPainter, QPen, QBrush, QPalette,
     QRadialGradient, QFontMetrics,
 )
-from PySide6.QtGui import QFont, QPalette, QColor
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QComboBox, QCheckBox,
     QTextEdit, QFileDialog, QGroupBox, QStatusBar, QMessageBox,
     QStyleFactory,
 )
-from PySide6.QtWidgets import QWidget
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -277,8 +276,10 @@ def _x265_params(crf: int, preset: int) -> str:
 def _svtav1_ffmpeg_args(crf: int, preset: int) -> list[str]:
     """FFmpeg args for SVT-AV1 (maps av1an preset=0..8 → svtav1 -preset 0..13)."""
     # av1an preset range 0-8 maps to SVT-AV1 preset range 0-13
-    # Scale roughly: 8→0, 6→4, 4→7, 2→10
-    svt_preset = max(0, min(13, round((8 - preset) * 13 / 8)))
+    # Scale: 8→0, 6→4, 4→7, 2→10. ceil() matches all four anchor points —
+    # round() snapped 6→3 (banker's rounding of 3.25), one preset slower
+    # than documented and ~30% longer encodes on the CPU path.
+    svt_preset = max(0, min(13, math.ceil((8 - preset) * 13 / 8)))
     return ["-c:v", "libsvtav1", "-preset", str(svt_preset), "-crf", str(crf),
             "-pix_fmt", "yuv420p10le", "-g", "240"]
 
@@ -324,24 +325,23 @@ def _nvenc_preset(preset: int) -> str:
 
 
 def _hevc_nvenc_args(crf: int, preset: int) -> list[str]:
-    """FFmpeg args for hevc_nvenc (x265/HEVC family hardware encoder)."""
-    return ["-c:v", "hevc_nvenc", "-preset", _nvenc_preset(preset),
-            "-tune", "hq", "-rc", "vbr", "-cq", str(crf), "-b:v", "0",
-            "-pix_fmt", "yuv420p", "-g", "240"]
+    """FFmpeg args for hevc_nvenc (x265/HEVC family hardware encoder).
+    Quality block delegates to encoder_quality_args — one source for the
+    NVENC tier mapping (smoke tests and encodes must not drift apart)."""
+    return ["-c:v", "hevc_nvenc"] + encoder_quality_args(
+        "nvenc", "hevc_nvenc", crf, preset)
 
 
 def _h264_nvenc_args(crf: int, preset: int) -> list[str]:
     """FFmpeg args for h264_nvenc (hardware H.264 — compatibility target)."""
-    return ["-c:v", "h264_nvenc", "-preset", _nvenc_preset(preset),
-            "-tune", "hq", "-rc", "vbr", "-cq", str(crf), "-b:v", "0",
-            "-pix_fmt", "yuv420p", "-g", "240"]
+    return ["-c:v", "h264_nvenc"] + encoder_quality_args(
+        "nvenc", "h264_nvenc", crf, preset)
 
 
 def _av1_nvenc_args(crf: int, preset: int) -> list[str]:
     """FFmpeg args for av1_nvenc (AV1 family hardware encoder, RTX 40+)."""
-    return ["-c:v", "av1_nvenc", "-preset", _nvenc_preset(preset),
-            "-tune", "hq", "-rc", "vbr", "-cq", str(crf), "-b:v", "0",
-            "-pix_fmt", "yuv420p", "-g", "240"]
+    return ["-c:v", "av1_nvenc"] + encoder_quality_args(
+        "nvenc", "av1_nvenc", crf, preset)
 
 
 # ── v4.9.0: Theora (OGV) — the inverted quality-scale wrapper ──
@@ -477,7 +477,7 @@ VIDEO_CODECS: list[VideoCodecProfile] = [
     # Vorbis), kept alive for compatibility with old players/portals.
     # ffmpeg-only: av1an has no Theora encoder, no GPU exists for it, and
     # its -q:v quality scale is inverted relative to CRF (see the wrapper
-    # section above). Canonical container is OGV; MKV can also hold it
+    # section above). Native container is OGV; MKV can also hold it
     # (soft warning), MP4/WebM cannot (hard block — see compat rules).
     VideoCodecProfile(
         label="Theora (OGV)",
@@ -522,6 +522,31 @@ AUDIO_PROFILES: list[AudioProfile] = [
         ffprobe_codec_name="iamf",
     ),
 ]
+
+# v4.12.0: libopus rejects every "side" surround layout —
+#   [libopus] Invalid channel layout 5.1(side) for specified mapping family -1
+#   → "Conversion failed!" → the WHOLE file fails (rc=234).
+# DTS, EAC3 and AC3 — the standard audio tracks on multi-GB movie rips —
+# all decode to 5.1(side), which is exactly why big files failed while
+# small AAC/phone files passed. ffmpeg does not auto-convert the layout
+# for libopus, so an explicit aformat allow-list is prepended to the
+# audio filter chain: swresample inserts the layout conversion
+# (5.1(side)→5.1, 5.0→5.1, 6.1→7.1; 7.1 preserved), and inputs already
+# in the list pass through untouched (no resampler, no quality loss).
+# libvorbis and flac accept 5.1(side) natively and get no filter.
+OPUS_LAYOUT_FILTER = "aformat=channel_layouts=mono|stereo|5.1|7.1"
+
+
+def _audio_filter_chain(audio_profile: AudioProfile) -> list[str]:
+    """Encoder-normalization filters that must lead the -af chain.
+
+    Returns a (possibly empty) list of filter graph segments; the callers
+    append the loudness volume filter and join with commas into a single
+    -af argument.
+    """
+    if audio_profile.ffmpeg_encoder_name == "libopus":
+        return [OPUS_LAYOUT_FILTER]
+    return []
 
 CONTAINER_PROFILES: list[ContainerProfile] = [
     ContainerProfile(label="MKV (Matroska)", ext="mkv"),
@@ -634,6 +659,24 @@ SUBTITLE_OPTIONS = [
     ("None",    None),
     ("English", "eng"),
 ]
+
+
+def inline_scale_filter(resolution: ResolutionProfile) -> str:
+    """The scale+pad chain every scaled encode path shares.
+
+    scale with force_original_aspect_ratio=decrease fits the source
+    INSIDE the target canvas; pad grows the frame to the full canvas
+    with black bars. Both halves are required: scale alone emits a
+    smaller-than-target frame for any source whose aspect ratio differs
+    from the preset's, and _verify_output_resolution enforces the exact
+    canvas — one builder for the ffmpeg, GPU and av1an paths so the
+    three cannot drift apart again.
+    """
+    return (
+        f"scale={resolution.width}:{resolution.height}:"
+        f"force_original_aspect_ratio=decrease:force_divisible_by=2,"
+        f"pad={resolution.width}:{resolution.height}:(ow-iw)/2:(oh-ih)/2"
+    )
 
 
 # v4.8.2: added .vob (DVD rips, MPEG-PS), .xvid (AVI/ASP rips) and .ogv
@@ -778,7 +821,7 @@ Pure stdlib; no internal package dependencies.
 
 @dataclass
 class DistroProfile:
-    family: str              # Canonical family: arch, debian, redhat, suse, nixos, unknown
+    family: str              # Base family: arch, debian, redhat, suse, nixos, unknown
     name: str                # Pretty name: "Arch Linux", "Fedora 40", etc.
     version_id: str          # e.g. "40", "15.6", "24.05"
     pkg_manager: str         # e.g. "pacman", "dnf", "zypper", "apt", "nix"
@@ -824,7 +867,7 @@ def _read_os_release() -> dict[str, str]:
 # v3 collapses the chain into a tuple-of-dicts table. Each entry has:
 #   ids:           tuple of distro_id strings that match this family
 #   id_likes:      tuple of ID_LIKE substrings that also match this family
-#   family:        canonical family name
+#   family:        base family name
 #   pkg_manager:   package manager binary name
 #   install_cmd:   template with {packages} placeholder
 #   extra_paths:   list of distro-specific binary search paths
@@ -1092,7 +1135,7 @@ def detect_distro() -> DistroProfile:
 # ════════════════════════════════════════════════════════════════════════════
 """License notice registry for third-party components.
 
-Holds the canonical ``LicenseNotice`` table + helpers that filter the
+Holds the single ``LicenseNotice`` table + helpers that filter the
 notices down to the ones active in the running environment. Pure data
 + pure functions; the ``env`` parameter is duck-typed so this module
 does not import ``EnvProbe`` (avoids a circular dependency).
@@ -1117,11 +1160,11 @@ class LicenseNotice:
     """Immutable descriptor for a third-party component license.
 
     SEI CERT MSC04-C spirit: secrets and licensing data are not duplicated
-    across the codebase; the canonical source is this table.
+    across the codebase; the one source is this table.
     """
     name: str            # e.g. "FFmpeg"
     spdx: str            # e.g. "LGPL-2.1-or-later"
-    home_url: str        # canonical upstream URL
+    home_url: str        # official upstream URL
     short: str           # one-line attribution shown in banners
     full: str            # multi-line notice shown in About dialog
 
@@ -1471,7 +1514,10 @@ GPU_PROFILES: list[GpuProfile] = [
         label="AMD RDNA 1/2 (RX 5000/6000-series) — VAAPI: H.264 + HEVC (AV1 decode only)",
         vendor="amd", api="vaapi",
         encoders={"h264": "h264_vaapi", "hevc": "hevc_vaapi"},
-        match=("RX 5", "RX 6", "5700", "5600", "6800", "6700", "6600", "6500"),
+        # No bare "RX 5" here: it also matches Polaris (RX 580), which
+        # belongs to amd-gcn below — the specific 4-digit RDNA1 model
+        # numbers keep the registry order honest.
+        match=("RX 6", "5500", "5600", "5700", "6800", "6700", "6600", "6500"),
         notes="RDNA 2 has AV1 decode only — AV1 encode stays on CPU.",
     ),
     GpuProfile(
@@ -1554,21 +1600,18 @@ def encoder_filter_chain(profile: GpuProfile) -> list[str]:
 
 
 def encoder_quality_args(api: str, encoder: str, crf: int, preset: int) -> list[str]:
-    """Constant-quality args for a hardware encoder. NVENC maps the CPU
-    preset tiers to p-presets; QSV uses very_fast/medium; VAAPI uses CQP
-    rate mode which has no preset knob."""
+    """Constant-quality args for a hardware encoder — single source for
+    every caller (smoke tests and real encodes share it, so test quality
+    tiers can never drift from encode quality tiers). NVENC maps the CPU
+    preset tiers to p-presets via _nvenc_preset; QSV uses ffmpeg's named
+    presets (veryfast … veryslow — no underscores); VAAPI uses CQP rate
+    mode which has no preset knob."""
     if api == "nvenc":
-        if preset <= 6:
-            p = "p7"
-        elif preset <= 8:
-            p = "p5"
-        else:
-            p = "p4"
-        return ["-preset", p, "-tune", "hq", "-rc", "vbr",
+        return ["-preset", _nvenc_preset(preset), "-tune", "hq", "-rc", "vbr",
                 "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p",
                 "-g", "240"]
     if api == "qsv":
-        p = "veryslow" if preset <= 6 else ("medium" if preset <= 8 else "very_fast")
+        p = "veryslow" if preset <= 6 else ("medium" if preset <= 8 else "veryfast")
         return ["-preset", p, "-global_quality", str(crf),
                 "-pix_fmt", "yuv420p", "-g", "240"]
     if api == "vaapi":
@@ -1612,6 +1655,24 @@ def ffprobe_validate(filepath: Path, ffprobe_bin: str) -> dict[str, object] | No
         return None
 
 
+def _safe_duration_from_info(info: dict | None) -> float | None:
+    """Duration seconds from an ffprobe JSON dict, or None.
+
+    ffprobe reports ``"duration": "N/A"`` for files it cannot measure;
+    a bare ``float()`` on that raises ValueError and kills the worker
+    thread. Every caller treats None as "unverifiable — don't block".
+    """
+    if not info:
+        return None
+    dur = (info.get("format") or {}).get("duration")
+    if dur is None:
+        return None
+    try:
+        return float(dur)
+    except (TypeError, ValueError):
+        return None
+
+
 def ffprobe_duration(filepath: Path, ffprobe_bin: str) -> float | None:
     """Return media duration in seconds via ffprobe, or None on failure.
 
@@ -1637,6 +1698,136 @@ def ffprobe_duration(filepath: Path, ffprobe_bin: str) -> float | None:
     except (OSError, subprocess.SubprocessError, ValueError):
         # ValueError covers json.JSONDecodeError and float() parse failures
         return None
+
+
+def _probe_tail_packets(path: Path, ffprobe_bin: str,
+                        seek_s: float, packet_count: int = 300,
+                        ) -> tuple[float | None, bool]:
+    """Read a small packet window starting at *seek_s* into the video stream.
+
+    Returns ``(max_pts, premature_end)``:
+
+      - ``max_pts`` — highest packet timestamp seen in the window (seconds),
+        or None when no packet timestamp could be read.
+      - ``premature_end`` — True when the demuxer reported the file ended
+        before its claimed duration (ffprobe/ffmpeg emit
+        "File ended prematurely" on truncated media).
+
+    Seeking near the claimed end of a COMPLETE file returns packets with
+    timestamps close to that end. On a TRUNCATED file the seek lands past
+    the available data: the demuxer warns and packets come back from
+    wherever data actually ends (typically near the start, because the
+    seek fails outright). This is the only reliable truncation signal for
+    Matroska — an MKV cut mid-write still reports the FULL duration in
+    its header, so duration alone cannot detect a partial.
+
+    *packet_count* defaults to 300 (≈ one 240-frame GOP plus margin): a
+    seek to T lands on the previous keyframe, which can sit a full GOP
+    before T, so the window must span the gap. Packet headers only — no
+    decoding — so 300 reads cost ~100ms even on multi-GB files.
+    """
+    cmd = [
+        ffprobe_bin,
+        "-v", "warning",
+        "-select_streams", "v:0",
+        "-read_intervals", f"{max(0.0, seek_s):.3f}%+#{packet_count}",
+        "-show_packets", "-show_entries", "packet=pts_time",
+        "-of", "json", str(path),
+    ]
+    try:
+        res = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        # Probe failure is NOT evidence of truncation — treating it as
+        # such (the v4.14.0 behavior) made a transient ffprobe error or
+        # timeout force a full re-encode of a perfectly valid archive.
+        # (None, False) = "unknown, don't block" — the same contract the
+        # duration/resolution verifiers use.
+        return (None, False)
+    stderr = res.stderr or ""
+    premature = (
+        "ended prematurely" in stderr.lower()
+        or "truncated" in stderr.lower()
+    )
+    max_pts: float | None = None
+    try:
+        data = json.loads(res.stdout or "")
+        for pkt in data.get("packets", []):
+            pts = pkt.get("pts_time")
+            if pts is None:
+                continue
+            try:
+                val = float(pts)
+            except (TypeError, ValueError):
+                continue
+            if max_pts is None or val > max_pts:
+                max_pts = val
+    except (ValueError, AttributeError):
+        return (None, premature)
+    return (max_pts, premature)
+
+
+def _output_is_complete(output_path: Path, ffprobe_bin: str,
+                        src_duration: float | None) -> bool:
+    """Heuristic completeness gate for an existing output file.
+
+    Complements the codec-match check in ``_output_already_encoded``:
+    a PARTIAL output (encode killed by timeout, OOM, power loss, or an
+    externally truncated file) still carries complete stream headers, so
+    ffprobe reports the right codecs — and Matroska even reports the full
+    claimed duration. This gate seeks near the end and verifies data is
+    actually there. Used to decide whether skip-existing may treat the
+    file as a finished archive.
+    """
+    out_duration = ffprobe_duration(output_path, ffprobe_bin)
+    if src_duration and out_duration and out_duration < 0.95 * src_duration:
+        # Honest-duration containers (MP4 with an intact moov, WebM) expose
+        # the truncation directly.
+        return False
+    # Seek ~3s before the claimed end (0.9x when the duration is unknown —
+    # the GOP is 240 frames, so the nearest keyframe can sit up to ~10s
+    # before the end; a 10% margin covers keyframe granularity).
+    if out_duration and out_duration > 0:
+        seek_s = out_duration - 3.0
+        reference = out_duration
+    elif src_duration and src_duration > 0:
+        seek_s = 0.9 * src_duration
+        reference = src_duration
+    else:
+        return True  # nothing comparable — keep codec-only behavior
+    max_pts, premature = _probe_tail_packets(output_path, ffprobe_bin, seek_s)
+    if premature:
+        return False
+    if max_pts is None:
+        # No packets at the tail. Distinguish "data missing" from "probe
+        # unverifiable" with a control probe at the head: packets exist at
+        # the start but not near the claimed end → the tail data is gone
+        # (observed on truncated faststart MP4, where the intact moov
+        # still advertises the full duration and no warning is emitted).
+        # Nothing readable anywhere → unverifiable, don't block the skip
+        # (same "can't verify, don't block" contract as
+        # _verify_output_resolution).
+        head_pts, _ = _probe_tail_packets(output_path, ffprobe_bin, 0.0, 24)
+        return head_pts is None
+    return max_pts >= 0.9 * reference
+
+
+def _ffmpeg_error_tail(stderr: str | None, max_chars: int = 300,
+                       max_lines: int = 3) -> str:
+    """Last informative lines of an ffmpeg stderr for user-facing errors.
+
+    ffmpeg's stderr on a long encode ends with ``\\r``-separated progress
+    stats (``frame= ... fps= ... time= ...``); taking the raw last-300
+    chars surfaces a progress line, not the error. Stat lines are dropped
+    before the tail is taken.
+    """
+    informative = [
+        ln for ln in (stderr or "").splitlines()
+        if ln and not ln.lstrip().startswith(("frame=", "size=", "[out#"))
+    ]
+    tail = "\n".join(informative[-max_lines:])
+    return tail[-max_chars:]
 
 
 def _verify_output_resolution(output_path: Path, ffprobe_bin: str, target_w: int, target_h: int) -> bool:
@@ -1777,23 +1968,23 @@ def _mkdir_private(path: Path) -> bool:
 
 
 def _worker_temp_dir(worker_pid: int, lane: str = "") -> Path:
-    """Return a per-worker temp subdir named by PID.
+    """Return a per-worker temp subdir named by PID (path only — no I/O).
 
     v3: each EncoderWorker gets its own subdir under the shared app temp
     dir, so the final cleanup sweep can safely nuke only this worker's
     intermediates without affecting a concurrent worker. The subdir is
-    also created with mode=0o700 (FIO09-C).
+    created on demand (mode=0o700, FIO09-C) by _ensure_temp_dir when the
+    queue actually starts — constructing a worker (the dry-run probe,
+    a cancelled start) must not leave directories behind.
 
-    v4.7.0: *lane* suffixes the dir ("gpu"/"cpu") for the hybrid
-    scheduler's concurrent lanes — both run in the SAME process, so the
-    PID alone no longer separates them, and a lane finishing early must
+    *lane* suffixes the dir ("gpu"/"cpu") for the hybrid scheduler's
+    concurrent lanes — both run in the SAME process, so the PID alone
+    does not separate them, and a lane finishing early must
     not sweep the other lane's intermediates out from under it.
     """
     base = _get_app_temp_dir()
     name = f"worker-{worker_pid}" + (f"-{lane}" if lane else "")
-    sub = base / name
-    _mkdir_private(sub)
-    return sub
+    return base / name
 
 
 def _temp_path_for(file_path: Path, suffix: str = ".scaled_tmp.mkv",
@@ -1811,6 +2002,211 @@ def _temp_path_for(file_path: Path, suffix: str = ".scaled_tmp.mkv",
     # Hash the absolute source path for uniqueness
     path_hash = hashlib.sha256(str(file_path.resolve()).encode()).hexdigest()[:12]
     return tmp_dir / f"{file_path.stem}.{path_hash}{suffix}"
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# ═══ resume cache (v4.13.0) ═══
+# ════════════════════════════════════════════════════════════════════════════
+"""Resumable encoding: checkpoint segments that survive across runs.
+
+A long CPU encode is written as N timed video segments plus one audio
+file in ``~/.cache/OpenTranscode/resume/<key>/``. The key binds the
+cache to the exact source (path, size, mtime) AND the exact encode
+settings (codec, crf, preset, audio, container, scale), so a settings
+change or a re-download invalidates it. On restart, finished segments
+are validated (duration + tail completeness) and reused; interrupted or
+missing ones re-encode; the pieces are concatenated with stream copy —
+the expensive video encode never restarts from zero.
+
+ffmpeg cannot append to a partial file, so segment checkpoints are the
+only correct resume mechanism for a single encode. Segment boundaries
+are exact-time re-encode cuts (``-ss S -t D``), which at a 240-frame
+GOP are indistinguishable from the monolithic output.
+"""
+
+_RESUME_DIR: Path | None = None
+_RESUME_MANIFEST = "manifest.json"
+_RESUME_AUDIO = "audio.mkv"
+_RESUME_GC_MAX_AGE_DAYS = 14
+
+# ffmpeg's progress stats line: "... time=00:12:34.56 bitrate= ..."
+_FFMPEG_TIME_RE = re.compile(r"time=(\d+):(\d{2}):(\d{2}(?:\.\d+)?)")
+
+
+def _fmt_hms(seconds: float | None) -> str:
+    """Compact H:MM:SS / M:SS formatter for progress and ETA lines."""
+    if seconds is None or seconds < 0:
+        return "?"
+    s = int(round(seconds))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    if h:
+        return f"{h}:{m:02d}:{sec:02d}"
+    return f"{m}:{sec:02d}"
+
+
+def _resume_root() -> Path:
+    """Persistent resume cache root (unlike the worker temp dir, it is
+    deliberately NOT swept at the end of a run)."""
+    global _RESUME_DIR
+    if _RESUME_DIR is not None:
+        return _RESUME_DIR
+    base = _get_app_temp_dir().parent / "resume"
+    _mkdir_private(base)
+    _RESUME_DIR = base
+    return base
+
+
+def _resume_settings_signature(encoder: str, crf: int, preset_val: int,
+                                audio_encoder: str, container_ext: str,
+                                scale_filter: str, audio_level_db: float,
+                                ) -> str:
+    """Identity of the encode SETTINGS — any change invalidates the cache."""
+    parts = [
+        encoder, str(crf), str(preset_val), audio_encoder, container_ext,
+        scale_filter or "-", f"{audio_level_db:.2f}",
+    ]
+    return "|".join(parts)
+
+
+def _resume_dir_for(source: Path, signature: str) -> Path:
+    """Cache directory for this (source, settings) pair.
+
+    Keyed on the source's CURRENT size and mtime in addition to the path
+    and settings, so a file that changed on disk never resumes stale
+    segments."""
+    try:
+        st = source.stat()
+        stat_part = f"{st.st_size}|{st.st_mtime_ns}"
+    except OSError:
+        stat_part = "unknown"
+    key = hashlib.sha256(
+        f"{source.resolve()}|{stat_part}|{signature}".encode()
+    ).hexdigest()[:24]
+    return _resume_root() / key
+
+
+def _resume_manifest_load(resume_dir: Path) -> dict | None:
+    try:
+        with open(resume_dir / _RESUME_MANIFEST, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _resume_manifest_save(resume_dir: Path, manifest: dict) -> None:
+    try:
+        # tmp + os.replace: a crash mid-json.dump would leave a
+        # truncated manifest, which loads as None and silently orphans
+        # every finished segment. The rename makes saves atomic.
+        tmp_path = resume_dir / (_RESUME_MANIFEST + ".tmp")
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(manifest, fh, indent=1)
+        os.replace(tmp_path, resume_dir / _RESUME_MANIFEST)
+    except OSError:
+        pass  # cache persistence is best-effort; encode still works
+
+
+def _resume_segment_plan(duration: float, segment_seconds: int) -> list[dict]:
+    """Deterministic (start, dur) split — the segment list is derived, not
+    stored per segment, so a partially-written manifest still yields the
+    same plan."""
+    segs = []
+    start = 0.0
+    while start < duration - 0.5:
+        dur = min(segment_seconds, duration - start)
+        segs.append({"index": len(segs), "start": round(start, 3),
+                     "dur": round(dur, 3)})
+        start += segment_seconds
+    return segs
+
+
+def _resume_segment_path(resume_dir: Path, index: int) -> Path:
+    return resume_dir / f"seg_{index:04d}.mkv"
+
+
+def _resume_gc(log_fn=None) -> int:
+    """Drop resume caches that are old (or unreadable). Called at queue
+    start — bounded work, keeps the cache from growing forever. Returns
+    the number of directories removed."""
+    removed = 0
+    root = _resume_root()
+    cutoff = time.time() - _RESUME_GC_MAX_AGE_DAYS * 86400
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        try:
+            mtime = entry.stat().st_mtime
+        except OSError:
+            continue
+        if mtime >= cutoff:
+            continue
+        shutil.rmtree(entry, ignore_errors=True)
+        removed += 1
+    if removed and log_fn is not None:
+        try:
+            log_fn(
+                f"RESUME: cleaned {removed} checkpoint cache(s) older than "
+                f"{_RESUME_GC_MAX_AGE_DAYS} days."
+            )
+        except (RuntimeError, OSError):
+            pass
+    return removed
+
+
+def _resume_cache_stats() -> tuple[int, int]:
+    """(checkpoint-set count, total bytes) currently held in the resume
+    cache — the "what would abandoning free" report. Only reads."""
+    root = _resume_root()
+    count = 0
+    total = 0
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return (0, 0)
+    for entry in entries:
+        try:
+            if entry.is_dir():
+                count += 1
+                for f in entry.rglob("*"):
+                    if f.is_file():
+                        total += f.stat().st_size
+            elif entry.is_file():
+                count += 1
+                total += entry.stat().st_size
+        except OSError:
+            continue
+    return (count, total)
+
+
+def _resume_release_all() -> tuple[int, int]:
+    """Delete EVERY resume checkpoint (the abandon-partials action).
+
+    Returns (checkpoint sets removed, bytes freed) as measured before
+    deletion. Only paths directly inside the resume root are touched —
+    outputs and sources are never on this path. The caller is expected
+    to gate this on no running queue: dropping an ACTIVE encode's cache
+    mid-file would strand its segments (the worker would recreate them,
+    but the partial work would be lost silently).
+    """
+    count, total = _resume_cache_stats()
+    root = _resume_root()
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return (0, 0)
+    for entry in entries:
+        try:
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+        except OSError:
+            continue
+    return (count, total)
 
 # ════════════════════════════════════════════════════════════════════════════
 # ═══ keepawake ═══
@@ -1850,9 +2246,14 @@ Design decisions:
   it's visually intrusive. systemd-inhibit is always-on when available.
 - The inhibit handle is held in a subprocess (not the main process) so
   it survives even if the GUI crashes — systemd cleans it up when the
-  subprocess exits.
+  subprocess exits. The child sets PR_SET_PDEATHSIG so a SIGKILLed
+  parent still takes it down (the one crash path systemd would NOT
+  clean up after, since the child itself keeps running).
 """
 
+# <linux/prctl.h> PR_SET_PDEATHSIG — "set the signal delivered when the
+# parent thread dies". 1 on every Linux architecture OpenTranscode runs on.
+_PR_SET_PDEATHSIG = 1
 
 
 class KeepAwake:
@@ -1969,16 +2370,27 @@ class KeepAwake:
             self._log_fn("KEEP-AWAKE: systemd-inhibit not found — "
                          "system may sleep during transcode")
             return
+        # Resolved BEFORE fork: loading a shared library inside
+        # preexec_fn (post-fork, pre-exec) can deadlock a threaded
+        # parent. Here the child only performs the one prctl syscall.
+        pdeathsig = None
         try:
-            # --what=handle-lid-switch:sleep — inhibit both lid-close and
-            #   automatic sleep/hibernate
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            if hasattr(libc, "prctl"):
+                pdeathsig = lambda: libc.prctl(_PR_SET_PDEATHSIG, signal.SIGKILL)
+        except OSError:
+            pdeathsig = None
+        try:
+            # --what=sleep:idle:handle-lid-switch — inhibit automatic
+            #   sleep, idle suspend AND lid-close (a laptop user who
+            #   shuts the lid mid-transcode must not suspend the queue)
             # --who=OpenTranscode — shown in `systemd-inhibit --list`
             # --why="Batch video transcode in progress" — shown in `systemd-inhibit --list`
             # --mode=block — block the action entirely (not just delay)
             self._inhibit_proc = subprocess.Popen(
                 [
                     inhibit_bin,
-                    "--what=sleep:idle",
+                    "--what=sleep:idle:handle-lid-switch",
                     "--who=OpenTranscode",
                     "--why=Batch video transcode in progress",
                     "--mode=block",
@@ -1986,10 +2398,14 @@ class KeepAwake:
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                # Don't put the child in a new session — we want it to die
-                # when the parent dies (implicit via Popen + stop()).
+                # prctl(PR_SET_PDEATHSIG, SIGKILL): if THIS process is
+                # SIGKILLed or hard-crashes, the kernel kills the
+                # inhibit child too. Without it, a `sleep infinity`
+                # holding the block lock outlives the app and the
+                # machine never auto-suspends until reboot.
+                preexec_fn=pdeathsig,
             )
-            self._log_fn("KEEP-AWAKE: systemd-inhibit active (sleep/idle blocked)")
+            self._log_fn("KEEP-AWAKE: systemd-inhibit active (sleep/idle/lid blocked)")
         except (OSError, subprocess.SubprocessError) as e:
             self._log_fn(f"KEEP-AWAKE: failed to acquire systemd-inhibit: {e}")
             self._inhibit_proc = None
@@ -2003,10 +2419,17 @@ class KeepAwake:
             self._inhibit_proc.wait(timeout=3)
         except subprocess.TimeoutExpired:
             self._inhibit_proc.kill()
-            self._inhibit_proc.wait(timeout=1)
+            try:
+                self._inhibit_proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass  # truly stuck — PDEATHSIG reaps it when we exit
         except (OSError, subprocess.SubprocessError):
             pass
         finally:
+            try:
+                self._inhibit_proc.wait(timeout=1)  # reap the exit status
+            except (subprocess.TimeoutExpired, OSError, ValueError):
+                pass
             self._inhibit_proc = None
             self._log_fn("KEEP-AWAKE: systemd-inhibit released")
 
@@ -2023,7 +2446,7 @@ class KeepAwake:
         try:
             subprocess.run(
                 [xdotool, "mousemove_relative", "--", str(delta), "0"],
-                capture_output=True, timeout=3,
+                capture_output=True, timeout=0.5,
             )
             self._nudge_count += 1
         except (OSError, subprocess.SubprocessError):
@@ -2043,6 +2466,69 @@ class KeepAwake:
 
     def __exit__(self, *args):
         self.stop()
+
+
+class SessionLog:
+    """v4.13.0: append-only log file for a GUI session.
+
+    The in-GUI log evaporates when the window closes — which is exactly
+    how a "why did my batch fail" question becomes unanswerable after the
+    fact. Every line shown in the UI is teed here, so a finished (or
+    crashed) session leaves its full transcript on disk. Files rotate:
+    only the newest *max_files* sessions are kept.
+
+    Location: ``$XDG_STATE_HOME/OpenTranscode/logs/`` (default
+    ``~/.local/state/OpenTranscode/logs/``), one file per session,
+    ``session-YYYYmmdd-HHMMSS.log``.
+    """
+
+    def __init__(self, max_files: int = 10):
+        self._max_files = max(1, max_files)
+        self._fh = None
+        self._path: Path | None = None
+
+    @property
+    def path(self) -> Path | None:
+        return self._path
+
+    def start(self) -> Path | None:
+        """Open a fresh session file (rotating old ones). Best-effort —
+        an unwritable state dir disables persistence, not the app."""
+        try:
+            state_base = os.environ.get("XDG_STATE_HOME", "")
+            base = (
+                Path(state_base) if state_base
+                else Path.home() / ".local" / "state"
+            ) / "OpenTranscode" / "logs"
+            base.mkdir(parents=True, exist_ok=True)
+            old = sorted(base.glob("session-*.log"))
+            for stale in old[: max(0, len(old) - (self._max_files - 1))]:
+                stale.unlink(missing_ok=True)
+            self._path = base / (
+                "session-" + time.strftime("%Y%m%d-%H%M%S") + ".log"
+            )
+            self._fh = open(self._path, "a", encoding="utf-8")
+        except OSError:
+            self._fh = None
+            self._path = None
+        return self._path
+
+    def write(self, line: str) -> None:
+        if self._fh is None:
+            return
+        try:
+            self._fh.write(line.rstrip("\n") + "\n")
+            self._fh.flush()
+        except OSError:
+            self._fh = None  # disk full/removed — stop persisting silently
+
+    def close(self) -> None:
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except OSError:
+                pass
+            self._fh = None
 
 # ════════════════════════════════════════════════════════════════════════════
 # ═══ env_probe ═══
@@ -2099,8 +2585,17 @@ class GpuInfo:
 
     @property
     def usable_encoders(self) -> list[str]:
-        """Encoders that passed the live encode test, preference order."""
-        return [e for e in _NVENC_ENCODER_NAMES if self.functional.get(e, False)]
+        """Encoders that passed the live encode test, preference order.
+
+        Covers every probed API, not just NVENC, so an AMD box with a
+        working hevc_vaapi reports has_gpu=True and the startup banner
+        names the hardware encoder it will use.
+        """
+        others = sorted(
+            e for e, ok in self.functional.items()
+            if ok and e not in _NVENC_ENCODER_NAMES
+        )
+        return [e for e in _NVENC_ENCODER_NAMES if self.functional.get(e, False)] + others
 
     @property
     def has_gpu(self) -> bool:
@@ -2108,9 +2603,16 @@ class GpuInfo:
 
     @property
     def first_failure_detail(self) -> str:
-        """First non-empty failure detail (for user-facing warnings)."""
+        """First non-empty failure detail (for user-facing warnings).
+
+        NVENC details are checked first (driver-mismatch text is the one
+        users can act on), then any other API's details.
+        """
         for e in _NVENC_ENCODER_NAMES:
             d = self.details.get(e, "")
+            if d:
+                return d
+        for d in self.details.values():
             if d:
                 return d
         return ""
@@ -2150,10 +2652,12 @@ def _probe_gpu(ffmpeg_bin: str) -> GpuInfo:
         info.encoders[enc] = f" {enc} " in encoders_out
 
     compiled_in = [e for e in _NVENC_ENCODER_NAMES if info.encoders[e]]
-    if not compiled_in:
-        return info  # no hardware encoders in this build — skip stage 2
 
     # --- GPU model name (display + profile auto-match) ---
+    # v4.14.1: this runs regardless of whether THIS ffmpeg build lists
+    # NVENC — an AMD/Intel box with an NVENC-less ffmpeg still needs its
+    # name probed and its VAAPI/QSV encoders smoke-tested; the old early
+    # return here disabled the entire GPU subsystem on those machines.
     nvidia_smi = shutil.which("nvidia-smi")
     if nvidia_smi:
         try:
@@ -2183,9 +2687,13 @@ def _probe_gpu(ffmpeg_bin: str) -> GpuInfo:
 
         # --- Stage 2 for the profile's hardware API ---
         if matched.api == "vaapi":
-            info.functional.update(_smoke_vaapi(ffmpeg_bin, matched))
+            results, details = _smoke_vaapi(ffmpeg_bin, matched)
         elif matched.api == "qsv":
-            info.functional.update(_smoke_qsv(ffmpeg_bin, matched))
+            results, details = _smoke_qsv(ffmpeg_bin, matched)
+        else:
+            results, details = {}, {}
+        info.functional.update(results)
+        info.details.update(details)
 
     # --- Stage 2: functional smoke test per compiled-in encoder ---
     for enc in compiled_in:
@@ -2248,25 +2756,31 @@ def _probe_pci_gpu_name() -> str:
             low = line.lower()
             if any(k in low for k in (" vga ", " 3d ", " display ")):
                 if "nvidia" not in low:  # nvidia handled via nvidia-smi
-                    # "01:00.0 VGA ...: AMD/ATI Navi 31 [Radeon RX 7900 XTX]"
-                    m = re.search(r":\s*(.+)$", line)
-                    return m.group(1).strip() if m else ""
+                    # "01:00.0 VGA compatible controller: AMD/ATI Navi 31
+                    # [Radeon RX 7900 XTX]" — split on the LAST colon:
+                    # earlier ones belong to the bus address and the
+                    # class text, not the device description.
+                    desc = line.rsplit(":", 1)[-1].strip()
+                    return desc
     except (OSError, subprocess.SubprocessError):
         pass
     return ""
 
 
-def _smoke_vaapi(ffmpeg_bin: str, profile) -> dict[str, bool]:
+def _smoke_vaapi(ffmpeg_bin: str, profile) -> tuple[dict[str, bool], dict[str, str]]:
     """Live-encode VAAPI encoders through the render node. VAAPI
     encoders only accept hardware surfaces, so the filter chain must
-    upload the lavfi frames."""
+    upload the lavfi frames. Returns (functional, details) — details
+    carries the first stderr line per failed encoder so the startup
+    banner can say WHY VAAPI failed, like the NVENC path does."""
     results: dict[str, bool] = {}
+    details: dict[str, str] = {}
     dev = resolve_vaapi_device()
     if not Path(dev).exists():
         for enc in profile.encoders.values():
             results[enc] = False
-            details_placeholder = f"no render node ({dev})"
-        return results
+            details[enc] = f"no render node ({dev})"
+        return results, details
     for enc in profile.encoders.values():
         try:
             cmd = (
@@ -2285,23 +2799,24 @@ def _smoke_vaapi(ffmpeg_bin: str, profile) -> dict[str, bool]:
                 for line in (res.stderr or "").splitlines():
                     line = line.strip()
                     if line:
-                        results[f"_detail_{enc}"] = False  # marker only
+                        line = re.sub(r"^\[[^]]+@\s*0x[0-9a-f]+\]\s*", "", line)
+                        details[enc] = line[:160]
                         break
-        except (OSError, subprocess.SubprocessError):
+        except subprocess.TimeoutExpired:
             results[enc] = False
-    # Strip the detail markers; keep real encoder results only, and put
-    # first error lines into a readable form for the caller.
-    cleaned: dict[str, bool] = {}
-    for k, v in results.items():
-        if not k.startswith("_detail_"):
-            cleaned[k] = v
-    return cleaned
+            details[enc] = f"{enc} smoke test timed out after 20s"
+        except (OSError, subprocess.SubprocessError) as e:
+            results[enc] = False
+            details[enc] = str(e)[:160]
+    return results, details
 
 
-def _smoke_qsv(ffmpeg_bin: str, profile) -> dict[str, bool]:
+def _smoke_qsv(ffmpeg_bin: str, profile) -> tuple[dict[str, bool], dict[str, str]]:
     """Live-encode QSV encoders (qsv encoders upload system frames
-    internally once a qsv device exists)."""
+    internally once a qsv device exists). Returns (functional, details)
+    — same contract as _smoke_vaapi."""
     results: dict[str, bool] = {}
+    details: dict[str, str] = {}
     for enc in profile.encoders.values():
         try:
             cmd = (
@@ -2315,9 +2830,20 @@ def _smoke_qsv(ffmpeg_bin: str, profile) -> dict[str, bool]:
             )
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
             results[enc] = res.returncode == 0
-        except (OSError, subprocess.SubprocessError):
+            if res.returncode != 0:
+                for line in (res.stderr or "").splitlines():
+                    line = line.strip()
+                    if line:
+                        line = re.sub(r"^\[[^]]+@\s*0x[0-9a-f]+\]\s*", "", line)
+                        details[enc] = line[:160]
+                        break
+        except subprocess.TimeoutExpired:
             results[enc] = False
-    return results
+            details[enc] = f"{enc} smoke test timed out after 20s"
+        except (OSError, subprocess.SubprocessError) as e:
+            results[enc] = False
+            details[enc] = str(e)[:160]
+    return results, details
 
 
 # ──────────────────────────────────────────────
@@ -2352,11 +2878,6 @@ class EnvProbe:
     gpu: GpuInfo = field(default_factory=GpuInfo)
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
-
-    @property
-    def ready(self) -> bool:
-        return (self.av1an_path is not None and self.ffmpeg_path is not None
-                and not self.errors and not self.missing_dep_pkgs)
 
     @property
     def dep_install_hint(self) -> str:
@@ -2490,9 +3011,12 @@ def _probe_ffmpeg_version(ffmpeg_bin: str) -> str | None:
         return None
 
 
-def _probe_runtime_deps(distro: DistroProfile) -> tuple[dict[str, bool], list[str]]:
+def _probe_runtime_deps(
+    distro: DistroProfile,
+) -> tuple[dict[str, bool], list[str], str, str | None, str | None]:
     """Check runtime dependencies that av1an needs to function.
-    Returns (deps_dict, missing_pkg_names).
+    Returns a 5-tuple:
+    (deps_dict, missing_pkg_names, vs_detail, vs_version, vs_dlopen_warning)
     
     Checks:
       - VapourSynth + VSScript (av1an loads libvapoursynth-script.so via dlopen
@@ -3001,6 +3525,20 @@ def _detect_av1an_svt_encoder(av1an_bin: str) -> str | None:
         return None
 
 
+def _env_prepend_path(var: str, value: str, env: dict[str, str]) -> None:
+    """Prepend *value* to a colon-joined env var, component-wise.
+
+    A substring ``in`` check false-positives when an existing entry merely
+    CONTAINS the new path (``/opt/home/u/.local/lib64`` contains
+    ``/home/u/.local/lib``), silently skipping the prepend and shadowing
+    the freshly built stack.
+    """
+    parts = [p for p in env.get(var, "").split(":") if p]
+    if value in parts:
+        return
+    env[var] = ":".join([value] + parts)
+
+
 def _av1an_env() -> dict[str, str]:
     """Build an env dict for subprocess that includes ~/.local/lib in LD_LIBRARY_PATH.
 
@@ -3014,20 +3552,14 @@ def _av1an_env() -> dict[str, str]:
     otherwise av1an loads the system VS and never sees the fresh stack.
     """
     env = os.environ.copy()
-    local_lib = str(Path.home() / ".local" / "lib")
-    existing = env.get("LD_LIBRARY_PATH", "")
-    if local_lib not in existing:
-        env["LD_LIBRARY_PATH"] = f"{local_lib}:{existing}".rstrip(":")
+    _env_prepend_path(
+        "LD_LIBRARY_PATH", str(Path.home() / ".local" / "lib"), env)
     try:
         user_site = Path(site.getusersitepackages())
         vs_dir = user_site / "vapoursynth"
         if vs_dir.is_dir() and (vs_dir / "libvsscript.so").exists():
-            existing = env.get("LD_LIBRARY_PATH", "")
-            if str(vs_dir) not in existing:
-                env["LD_LIBRARY_PATH"] = f"{vs_dir}:{existing}".rstrip(":")
-            py_path = env.get("PYTHONPATH", "")
-            if str(user_site) not in py_path:
-                env["PYTHONPATH"] = f"{user_site}:{py_path}".rstrip(":")
+            _env_prepend_path("LD_LIBRARY_PATH", str(vs_dir), env)
+            _env_prepend_path("PYTHONPATH", str(user_site), env)
     except (AttributeError, OSError):
         pass
     return env
@@ -3048,8 +3580,11 @@ _VS_PLUGIN_PROBE_PATHS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("bestsource", ("libbestsource.so", "libvsbestsource.so")),
     # dgdecnv: NVIDIA hardware-accelerated decoder
     ("dgdecnv",    ("libdgdecnv.so",)),
-    # vszip: high-performance resize/format plugins
-    ("vszip",      ("libvszip.so",)),
+    # INDEXERS ONLY. vszip (resize/format) was listed here once — it
+    # cannot index sources, so counting it made the probe report "fast
+    # chunk method available" on boxes where av1an still had to fall
+    # back to Hybrid (and fail) — the exact failure the probe exists to
+    # prevent.
 )
 
 
@@ -3161,8 +3696,6 @@ def _av1an_vsscript_smoke_test(
         # Build minimal av1an command
         worker_flag = av1an_flags.get("worker", "--workers")
         vparams_flag = av1an_flags.get("video_params", "--video-params")
-        aparams_flag = av1an_flags.get("audio_params", "--audio-params")
-
         cmd = [
             av1an_bin,
             "-i", str(test_in),
@@ -3362,20 +3895,38 @@ Depends on:
 #  ENCODER WORKER (QThread, from PySide6 ver, extended)
 # ──────────────────────────────────────────────
 
-def scan_input_files(in_dir: Path, extensions: set[str]) -> list[Path]:
+def scan_input_files(in_dir: Path, extensions: set[str],
+                     exclude_dir: Path | None = None) -> list[Path]:
     """Collect the transcodable files under *in_dir* (v4.7.0).
 
     Used by ``EncoderWorker.run()`` for the default whole-directory scan
     AND by the hybrid scheduler's pre-scan, which must partition the
     queue BEFORE the per-lane workers are constructed. Excludes leftover
     pre-scale intermediates from previous failed runs.
+
+    *exclude_dir* (the queue's out_dir) keeps the scan from feeding this
+    app's own outputs back in: a nested out_dir (in=/videos,
+    out=/videos/av1) otherwise re-encodes every ``*_archived.mkv`` the
+    previous run produced — and with delete-source on, eats the archive
+    generation by generation.
     """
-    return sorted(
-        f for f in in_dir.rglob("*")
-        if f.is_file()
-        and f.suffix.lower() in extensions
-        and not f.name.endswith(".scaled_tmp.mkv")
-    )
+    exclude_resolved = exclude_dir.resolve() if exclude_dir is not None else None
+    results: list[Path] = []
+    for f in in_dir.rglob("*"):
+        if not f.is_file():
+            continue
+        if f.suffix.lower() not in extensions:
+            continue
+        if f.name.endswith(".scaled_tmp.mkv"):
+            continue
+        if exclude_resolved is not None:
+            try:
+                f.resolve().relative_to(exclude_resolved)
+                continue  # inside the output tree — not a source
+            except ValueError:
+                pass
+        results.append(f)
+    return sorted(results)
 
 
 def selected_gpu_profile(env):
@@ -3452,6 +4003,28 @@ class EncoderWorker(QThread):
     _current_idx = 0
     _current_total = 0
     _current_filename = ""
+    # v4.13.0: same contract for the resume/progress/failure-summary
+    # state (immutable defaults are class-safe; the mutable _fail_records
+    # list is created lazily in _fail instead of shared here).
+    _progress_total_seconds = None
+    _progress_base_seconds = 0.0
+    _active_resume_dir = None
+    _current_scale_filter = ""
+    resumable = True
+    resume_segment_seconds = 600
+    # Distinguishes the consecutive-failure auto-abort from a user STOP:
+    # both set _stop, but the queue banner must not claim the user asked
+    # for an abort the guard triggered on its own.
+    _aborted_by_failures = False
+    # Per-file ffprobe JSON cache (created lazily — never a class-level
+    # mutable): the pre-scan, pre-flight validation and _validate_file
+    # all probe the same file before any encoding starts; one subprocess
+    # per file per (path, mtime), not three.
+    _ffprobe_cache = None
+    # Default so __new__-built (test) workers calling _validate_file
+    # without a prior run() don't AttributeError — run() rebinds a
+    # fresh dict per queue, so this default is never mutated in place.
+    _file_res_map: dict = {}
 
     def __init__(
         self,
@@ -3528,7 +4101,7 @@ class EncoderWorker(QThread):
         # v4.1.0: intelligent chunking overrides. Falls back to
         # env.av1an_flags if not explicitly passed (so the CLI flags
         # --max-workers / --threads-per-worker reach the GUI-spawned
-        # worker without ui_window.py code changes).
+        # worker without UI code changes).
         self.max_workers = max_workers if max_workers is not None else (
             env.av1an_flags.get("max_workers") if isinstance(
                 env.av1an_flags.get("max_workers"), int
@@ -3589,6 +4162,30 @@ class EncoderWorker(QThread):
         # VapourSynth filter-arg quirks on older builds. Toggle via the
         # "Inline scale (no intermediate)" UI checkbox or --inline-scale.
         self.inline_scale = bool(env.av1an_flags.get("inline_scale", False))
+        # v4.13.0: resumable encoding — the CPU ffmpeg path encodes long
+        # files as checkpointed segments in a persistent cache
+        # (~/.cache/OpenTranscode/resume/), so an interrupted encode
+        # (STOP, timeout, crash, power loss) finishes from where it left
+        # off on the next run instead of starting over. Default ON;
+        # disable with --no-resume or the UI checkbox. Only the CPU
+        # ffmpeg path uses it (GPU encodes finish in minutes; av1an has
+        # its own chunking).
+        self.resumable = bool(env.av1an_flags.get("resumable", True))
+        self.resume_segment_seconds = max(
+            30, int(env.av1an_flags.get("resume_segment_seconds", 600))
+        )
+        # v4.13.0: per-file context for the live progress line. Total
+        # duration (seconds) is stashed by _ffmpeg_fallback_encode before
+        # the encode starts; _run_with_stop_check parses ffmpeg's
+        # "time=" stats and emits percent/ETA lines against it. The base
+        # is the already-done prefix when resuming segmented encodes.
+        self._progress_total_seconds: float | None = None
+        self._progress_base_seconds: float = 0.0
+        # v4.13.0: failure-reason roll-up for the queue summary.
+        self._fail_records: list[tuple[str, str]] = []
+        # v4.13.0: active resume directory for the file being encoded
+        # (set by _segmented_encode; removed after the output verifies).
+        self._active_resume_dir: Path | None = None
         # Stashed per-file by _process_one_file so _encode_one can inject
         # the scale filter into av1an's --ffmpeg-filter-args without
         # changing its (recursively-called) signature.
@@ -3609,7 +4206,6 @@ class EncoderWorker(QThread):
         # v5-02: track consecutive failures with the same error pattern.
         # After 3 consecutive same-pattern failures, auto-abort the queue.
         self._consecutive_fail_count = 0
-        self._last_fail_pattern: str | None = None
         # v3 (OTC-013, SEI CERT FIO09-C): each worker gets its own
         # per-PID subdir under the shared app temp dir, so the final
         # cleanup sweep can safely nuke only this worker's intermediates
@@ -3618,8 +4214,7 @@ class EncoderWorker(QThread):
         self.file_subset = file_subset
         self.lane = lane
         self.ffmpeg_threads = ffmpeg_threads
-        self._temp_dir = _worker_temp_dir(os.getpid(), lane=lane)
-        # v6-06: KeepAwake instance — started in run(), stopped in finally.
+        self._temp_dir = _worker_temp_dir(os.getpid(), lane=lane)        # v6-06: KeepAwake instance — started in run(), stopped in finally.
         # mouse_nudge defaults to False (opt-in) to avoid surprising the
         # user with cursor movement. systemd-inhibit is always-on when
         # available (no visible side effects).
@@ -3756,7 +4351,7 @@ class EncoderWorker(QThread):
         self,
         cmd: list[str],
         env: dict[str, str] | None = None,
-        timeout: int = 7200,
+        timeout: int = 86400,
         log_prefix: str = "  ",
     ) -> tuple[str, int, str, str]:
         """Run a subprocess with STOP-button support.
@@ -3832,17 +4427,27 @@ class EncoderWorker(QThread):
         # line boundaries, so av1an's progress bar renders correctly.
         # Incomplete trailing data is buffered until the next read
         # completes the line.
-        def _drain(stream, buf, emit_fn, prefix):
+        def _drain(stream, buf, emit_fn, prefix, progress_holder=None):
             """Read from stream into buf, emitting each complete line via
             emit_fn. Handles \\n and \\r as line boundaries."""
             pending = ""
+            emit_dead = False
             try:
                 while True:
                     chunk = stream.read(4096)
                     if not chunk:
                         break
                     buf.write(chunk)
-                    if emit_fn is None:
+                    # v4.13.0: track ffmpeg's encoded-position from the
+                    # \r progress stats ("time=HH:MM:SS.ms") — the poll
+                    # loop turns it into a percent/ETA line. Runs in
+                    # quiet mode too; costs one regex per chunk.
+                    if progress_holder is not None:
+                        m = _FFMPEG_TIME_RE.search(chunk)
+                        if m is not None:
+                            h, mi, s = int(m.group(1)), int(m.group(2)), float(m.group(3))
+                            progress_holder["t"] = h * 3600 + mi * 60 + s
+                    if emit_fn is None or emit_dead:
                         continue
                     pending += chunk
                     # Emit each complete line (delimited by \n or \r).
@@ -3866,17 +4471,17 @@ class EncoderWorker(QThread):
                                 emit_fn(f"{prefix}{stripped}")
                             except (RuntimeError, OSError):
                                 # Signal might be disconnected mid-encode
-                                # if the GUI is closing. Stop emitting
-                                # but keep draining the buffer.
-                                emit_fn = None
+                                # if the GUI is closing. Stop EMITTING but
+                                # keep draining — if this thread exits,
+                                # the child blocks on a full pipe and the
+                                # encode hangs until the timeout.
+                                emit_dead = True
                                 break
-                    if emit_fn is None:
-                        break
             except (OSError, ValueError):
                 # Stream closed under us or process gone — stop reading.
                 pass
             # Emit any remaining pending data (process exited mid-line).
-            if emit_fn is not None:
+            if emit_fn is not None and not emit_dead:
                 stripped = pending.rstrip()
                 if stripped:
                     try:
@@ -3890,6 +4495,7 @@ class EncoderWorker(QThread):
         # still captures everything for diagnostic purposes (returned
         # to caller as stdout/stderr).
         tail_emit = self.log_msg.emit if self.verbose else None
+        progress_holder: dict = {"t": None}
         t_out = threading.Thread(
             target=_drain,
             args=(proc.stdout, stdout_buf, tail_emit, tail_prefix),
@@ -3897,7 +4503,8 @@ class EncoderWorker(QThread):
         )
         t_err = threading.Thread(
             target=_drain,
-            args=(proc.stderr, stderr_buf, tail_emit, tail_prefix),
+            args=(proc.stderr, stderr_buf, tail_emit, tail_prefix,
+                  progress_holder),
             daemon=True,
         )
         t_out.start()
@@ -3906,6 +4513,7 @@ class EncoderWorker(QThread):
         status = "ok"
         rc: int | None = None
         start_time = time.monotonic()
+        last_progress_line = start_time
         # v4.1.1: heartbeat timer — emit a "still encoding" message every
         # 30 seconds so the user knows the process is alive even if av1an
         # isn't producing line-delimited output (e.g. during a long SVT-AV1
@@ -3949,10 +4557,11 @@ class EncoderWorker(QThread):
                 self.log_msg.emit(f"{log_prefix}STOP: Subprocess terminated.")
                 break
 
-            if time.monotonic() - start_time > timeout:
+            if timeout > 0 and time.monotonic() - start_time > timeout:
                 # Overall timeout — kill the process group.  The caller
                 # logs the user-visible TIMEOUT message (it includes the
                 # file name / "ffmpeg" context this helper doesn't know).
+                # timeout <= 0 means "no timeout" (--timeout 0).
                 try:
                     os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
                 except (ProcessLookupError, OSError):
@@ -3976,6 +4585,31 @@ class EncoderWorker(QThread):
                 )
                 last_heartbeat = now
 
+            # v4.13.0: live progress — user-facing even in quiet mode.
+            # A multi-hour encode that prints nothing between its start
+            # banner and its status line looks hung. Parsed from
+            # ffmpeg's own stats, throttled to one line per 30s, only
+            # while the caller stashed a total duration (encodes; not
+            # probes, pre-scales, or analyses).
+            total = self._progress_total_seconds
+            if (
+                total is not None and total > 0
+                and progress_holder["t"] is not None
+                and now - last_progress_line >= HEARTBEAT_INTERVAL
+            ):
+                done = (self._progress_base_seconds or 0.0) + progress_holder["t"]
+                pct = max(0.0, min(100.0, 100.0 * done / total))
+                elapsed = now - start_time
+                eta = (
+                    elapsed * (1.0 - pct / 100.0) / (pct / 100.0)
+                    if pct > 2 else None
+                )
+                eta_txt = f", ETA ~{_fmt_hms(eta)}" if eta is not None else ""
+                self.log_msg.emit(
+                    f"{log_prefix}{pct:5.1f}%  ({_fmt_hms(done)} / {_fmt_hms(total)}){eta_txt}"
+                )
+                last_progress_line = now
+
             time.sleep(1)
 
         # Wait for drainer threads to finish reading any remaining pipe
@@ -3984,6 +4618,12 @@ class EncoderWorker(QThread):
         # ResourceWarning under -X dev).
         t_out.join(timeout=10)
         t_err.join(timeout=10)
+        # Reap the child even on the "truly stuck" stop path — an
+        # unreaped exit status leaks a zombie per stopped encode.
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
         try:
             proc.stdout.close()
         except (OSError, ValueError):
@@ -4046,36 +4686,43 @@ class EncoderWorker(QThread):
         # Belt-and-suspenders: if a target resolution is set, inject -vf scale
         # directly into the ffmpeg command. This guarantees the output resolution
         # matches the dropdown even if the intermediate pre-scale was bypassed.
+        # The pad half is NOT optional: scale with
+        # force_original_aspect_ratio=decrease letterboxes geometrically but
+        # still emits a smaller frame for mismatched aspect ratios, and
+        # _verify_output_resolution enforces the exact target canvas — without
+        # pad, a 4:3 source targeted at 16:9 encodes fully and then fails
+        # verification.
         vf_scale_args: list[str] = []
         if self.resolution.width is not None and self.resolution.height is not None:
             if self._gpu_api == "vaapi":
                 # v4.8.0: VAAPI scales ON the hardware — combine the
-                # scalar with the hwupload upload in one chain.
+                # scalar with the hwupload upload in one chain (pad must
+                # precede the format/hwupload pair: padding happens in
+                # system memory).
                 vf_scale_args = [
                     "-vf", (
-                        f"scale={self.resolution.width}:{self.resolution.height}:"
-                        f"force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                        f"{inline_scale_filter(self.resolution)},"
                         f"format=nv12,hwupload"
                     ),
                 ]
                 hw_filter_args = []
             else:
-                vf_scale_args = [
-                    "-vf", (
-                        f"scale={self.resolution.width}:{self.resolution.height}:"
-                        f"force_original_aspect_ratio=decrease:force_divisible_by=2"
-                    ),
-                ]
+                vf_scale_args = ["-vf", inline_scale_filter(self.resolution)]
 
-        # Audio args from profile
+        # Audio args from profile. v4.12.0: libopus gets an aformat layout
+        # normalizer prepended — see OPUS_LAYOUT_FILTER. The filter chain
+        # composes with the loudness volume filter (single -af, comma-joined).
         audio_args = list(self.audio_profile.params)
+        af_chain: list[str] = _audio_filter_chain(self.audio_profile)
         if abs(self.audio_level_db) > 0.01:
             per_file_gain = self._analyze_audio_loudness(file_path)
             if per_file_gain is not None and abs(per_file_gain) > 0.01:
-                audio_args.extend(["-af", f"volume={per_file_gain:+.1f}dB"])
+                af_chain.append(f"volume={per_file_gain:+.1f}dB")
             else:
                 static_db = f"{self.audio_level_db:+.1f}".replace("+", "")
-                audio_args.extend(["-af", f"volume={static_db}dB"])
+                af_chain.append(f"volume={static_db}dB")
+        if af_chain:
+            audio_args.extend(["-af", ",".join(af_chain)])
 
         # Container-specific muxer flags. -movflags +faststart is MP4-only
         # (it relocates the moov atom for streaming); passing it for MKV or
@@ -4086,13 +4733,11 @@ class EncoderWorker(QThread):
         if self.container.ext == "mp4":
             mux_flags = ["-movflags", "+faststart"]
 
-        cmd = [self.env.ffmpeg_path] + hw_pre_args + [
-            "-i", str(encode_input),
-        ] + vf_scale_args + hw_filter_args + v_args
         # v4.7.0: CPU lane thread cap in hybrid mode (the GPU lane's
         # NVENC job keeps ~2 threads for decode/mux). Never applied on
         # the GPU path — NVENC throughput is silicon-bound, not
         # thread-bound. Skipped when the cap is 0/unset.
+        thread_args: list[str] = []
         if self._gpu_encoder is None and self.ffmpeg_threads:
             # v4.7.1: libx265 maps -threads to frame-threads, capped at
             # X265_MAX_FRAME_THREADS (16) — larger values abort the
@@ -4101,13 +4746,51 @@ class EncoderWorker(QThread):
             threads = self.ffmpeg_threads
             if ffmpeg_enc == "libx265":
                 threads = min(threads, 16)
-            cmd += ["-threads", str(threads)]
-        cmd += audio_args + mux_flags + [
+            thread_args = ["-threads", str(threads)]
+
+        # v4.13.0: resumable segmented encode. Long CPU encodes write
+        # checkpoint segments to a persistent cache, so an interrupted
+        # run (STOP, timeout, crash, power loss) finishes from where it
+        # left off instead of restarting a multi-hour encode. Falls
+        # back to the monolithic encode below whenever the segmented
+        # path is ineligible or its assembly fails.
+        if (
+            self.resumable
+            and self._gpu_encoder is None
+            and self.container.ext in ("mkv", "mp4", "webm")
+            and self.audio_profile.ffmpeg_encoder_name != "libiamf"
+            and self.env.ffprobe_path
+        ):
+            src_duration = ffprobe_duration(file_path, self.env.ffprobe_path)
+            if src_duration and src_duration >= 2 * self.resume_segment_seconds:
+                outcome, detail = self._segmented_encode(
+                    file_path, encode_input, output_f, src_duration,
+                    ffmpeg_enc, v_args, vf_scale_args, audio_args,
+                    mux_flags, thread_args,
+                )
+                if outcome in ("done", "fail", "stop"):
+                    return outcome == "done"
+                # "unusable" — cache wiped by the segmented path; encode
+                # monolithically.
+                self._vlog(
+                    f"  Resume: segmented path unavailable ({detail}) — "
+                    f"encoding in one pass."
+                )
+
+        cmd = [self.env.ffmpeg_path] + hw_pre_args + [
+            "-i", str(encode_input),
+        ] + vf_scale_args + hw_filter_args + v_args + thread_args \
+            + audio_args + mux_flags + [
             "-y",
             str(output_f),
         ]
 
         try:
+            self._progress_total_seconds = (
+                ffprobe_duration(file_path, self.env.ffprobe_path)
+                if self.env.ffprobe_path else None
+            )
+            self._progress_base_seconds = 0.0
             result = self._run_with_stop_check(cmd, timeout=self.encode_timeout, log_prefix="  ")
             status, rc, stdout, stderr = result
 
@@ -4119,7 +4802,19 @@ class EncoderWorker(QThread):
                 output_f.unlink(missing_ok=True)
                 return False
             if status == "timeout":
-                self.log_msg.emit(f"{self._status_prefix()}FAIL: timeout (exceeded {self.encode_timeout}s limit)")
+                # Remove the partial output — a truncated file still probes
+                # as the right codec, and skip-existing would treat it as a
+                # finished archive on every later run (the "large file never
+                # re-encodes" trap). This closes the gap the v4.7.1 rc!=0 /
+                # STOP cleanup missed.
+                output_f.unlink(missing_ok=True)
+                self._fail(
+                    f"{self._status_prefix()}FAIL: timeout (exceeded {self.encode_timeout}s limit)"
+                )
+                self.log_msg.emit(
+                    f"  Long CPU encodes can exceed the limit — raise it with "
+                    f"--timeout SECONDS (currently {self.encode_timeout}s)."
+                )
                 return False
 
             # status == "ok" — wrap in CompletedProcess so the downstream
@@ -4138,15 +4833,17 @@ class EncoderWorker(QThread):
                 if out_size > 1024:
                     return True
                 else:
-                    self.log_msg.emit(
-                        f"  INTEGRITY: output only {ratio * 100:.1f}% of source."
+                    self._fail(
+                        f"{self._status_prefix()}FAIL: output only "
+                        f"{ratio * 100:.1f}% of source (integrity gate)."
                     )
                     output_f.unlink(missing_ok=True)
                     return False
             else:
-                stderr_snip = (res.stderr or "")[-300:]
-                self.log_msg.emit(
-                    f"  ffmpeg error (rc={res.returncode}): {stderr_snip.strip()}"
+                stderr_snip = _ffmpeg_error_tail(res.stderr)
+                self._fail(
+                    f"{self._status_prefix()}FAIL: ffmpeg error "
+                    f"(rc={res.returncode}): {stderr_snip.strip()}"
                 )
                 # v4.7.1: remove the partial output. Without this, a
                 # failed encode left a truncated file that ffprobe can
@@ -4155,8 +4852,312 @@ class EncoderWorker(QThread):
                 output_f.unlink(missing_ok=True)
                 return False
         except OSError as e:
-            self.log_msg.emit(f"{self._status_prefix()}FAIL: system error: {e}")
+            self._fail(f"{self._status_prefix()}FAIL: system error: {e}")
             return False
+        finally:
+            self._progress_total_seconds = None
+            self._progress_base_seconds = 0.0
+
+    # ── v4.13.0: resumable segmented encoding ──
+
+    def _fail(self, message: str) -> None:
+        """Emit a user-facing FAIL line and record its reason for the
+        queue-end summary (deduped per file)."""
+        self.log_msg.emit(message)
+        reason = message.split("— ", 1)[-1].strip()
+        if reason.upper().startswith("FAIL:"):
+            reason = reason[5:].strip()
+        reason = reason[:100] or "unknown"
+        name = self._current_filename or "?"
+        records = getattr(self, "_fail_records", None)
+        if records is None:
+            records = self._fail_records = []
+        if not any(n == name and r == reason for n, r in records):
+            records.append((name, reason))
+
+    def _release_resume_cache(self) -> None:
+        """Drop the checkpoint cache once its output verified — the resume
+        data has served its purpose and only occupies disk afterwards."""
+        resume_dir = getattr(self, "_active_resume_dir", None)
+        self._active_resume_dir = None
+        if resume_dir is None:
+            return
+        shutil.rmtree(resume_dir, ignore_errors=True)
+        self._vlog(f"  Resume: checkpoints released ({resume_dir.name}).")
+
+    def _resume_segment_valid(self, seg_path: Path, expected_dur: float) -> bool:
+        """A finished segment is reusable only when its duration lands in
+        range, its video codec matches the profile, and its tail is not
+        truncated (a segment cut off mid-write still has valid headers)."""
+        try:
+            if not seg_path.exists() or seg_path.stat().st_size <= 1024:
+                return False
+        except OSError:
+            return False
+        if not self.env.ffprobe_path:
+            return False
+        dur = ffprobe_duration(seg_path, self.env.ffprobe_path)
+        if dur is None or dur < 0.9 * expected_dur or dur > expected_dur + 2.0:
+            return False
+        info = ffprobe_validate(seg_path, self.env.ffprobe_path)
+        vstream = (
+            next((s for s in (info or {}).get("streams", [])
+                  if s.get("codec_type") == "video"), None)
+        )
+        expected_codec = self.video_codec.ffprobe_codec_name
+        if expected_codec and (
+            vstream is None or vstream.get("codec_name") != expected_codec
+        ):
+            return False
+        _, premature = _probe_tail_packets(
+            seg_path, self.env.ffprobe_path,
+            max(0.0, expected_dur - 1.5),
+        )
+        return not premature
+
+    def _resume_audio_valid(self, audio_path: Path, src_duration: float) -> bool:
+        try:
+            if not audio_path.exists() or audio_path.stat().st_size <= 1024:
+                return False
+        except OSError:
+            return False
+        if not self.env.ffprobe_path:
+            return False
+        dur = ffprobe_duration(audio_path, self.env.ffprobe_path)
+        if dur is None or dur < 0.95 * src_duration:
+            return False
+        info = ffprobe_validate(audio_path, self.env.ffprobe_path)
+        astream = (
+            next((s for s in (info or {}).get("streams", [])
+                  if s.get("codec_type") == "audio"), None)
+        )
+        expected_codec = self.audio_profile.ffprobe_codec_name
+        if expected_codec and (
+            astream is None or astream.get("codec_name") != expected_codec
+        ):
+            return False
+        return True
+
+    def _segmented_encode(
+        self,
+        file_path: Path,
+        encode_input: Path,
+        output_f: Path,
+        duration: float,
+        ffmpeg_enc: str,
+        v_args: list[str],
+        vf_scale_args: list[str],
+        audio_args: list[str],
+        mux_flags: list[str],
+        thread_args: list[str],
+    ) -> tuple[str, str]:
+        """Checkpoint-segmented encode with cross-run resume.
+
+        Returns ``(outcome, detail)``:
+
+          - ``("done", "")``    — output_f assembled and size-valid.
+          - ``("stop", "")``    — user STOP; finished segments are kept
+                                  for the next run (no fail_count bump —
+                                  the caller honors self._stop).
+          - ``("fail", reason)``— a segment (or the audio pass) failed
+                                  hard; earlier segments are kept.
+          - ``("unusable", r)`` — segmented path cannot apply or its
+                                  assembly failed; cache wiped, caller
+                                  falls back to the monolithic encode.
+        """
+        if not self.env.ffprobe_path:
+            return ("unusable", "ffprobe unavailable")
+        try:
+            source_stat = file_path.stat()
+        except OSError:
+            return ("unusable", "cannot stat source")
+
+        info = ffprobe_validate(file_path, self.env.ffprobe_path)
+        has_audio = any(
+            s.get("codec_type") == "audio"
+            for s in (info or {}).get("streams", [])
+        ) and bool(self.audio_profile.params)
+
+        signature = _resume_settings_signature(
+            ffmpeg_enc, self.crf, self.preset_val,
+            self.audio_profile.ffmpeg_encoder_name or "-",
+            self.container.ext, self._current_scale_filter,
+            self.audio_level_db,
+        )
+        seg_plan = _resume_segment_plan(duration, self.resume_segment_seconds)
+        resume_dir = _resume_dir_for(file_path, signature)
+        manifest = _resume_manifest_load(resume_dir)
+        if (
+            manifest is None
+            or manifest.get("signature") != signature
+            or manifest.get("source_size") != source_stat.st_size
+            or abs(float(manifest.get("duration", 0)) - duration) > 1.0
+            or int(manifest.get("segment_seconds", 0)) != self.resume_segment_seconds
+            or bool(manifest.get("has_audio")) != has_audio
+        ):
+            shutil.rmtree(resume_dir, ignore_errors=True)
+            resume_dir.mkdir(parents=True, exist_ok=True)
+            manifest = {
+                "version": 1,
+                "signature": signature,
+                "source": str(file_path),
+                "source_size": source_stat.st_size,
+                "duration": duration,
+                "segment_seconds": self.resume_segment_seconds,
+                "has_audio": has_audio,
+            }
+            _resume_manifest_save(resume_dir, manifest)
+        else:
+            resume_dir.mkdir(parents=True, exist_ok=True)
+        self._active_resume_dir = resume_dir
+
+        # ── Audio: encoded once for the whole file (fast), reused across
+        # interruptions. Cutting audio per-segment would risk boundary
+        # glitches; one pass sidesteps them entirely.
+        audio_path = resume_dir / _RESUME_AUDIO
+        if has_audio and not self._resume_audio_valid(audio_path, duration):
+            audio_path.unlink(missing_ok=True)
+            audio_cmd = [
+                self.env.ffmpeg_path,
+                "-i", str(encode_input),
+                "-map", "0:a:0", "-vn",
+            ] + audio_args + ["-y", str(audio_path)]
+            self._vlog(f"  Resume: encoding audio pass. CMD: {' '.join(audio_cmd)}")
+            status, rc, _out, err = self._run_with_stop_check(
+                audio_cmd, timeout=self.encode_timeout, log_prefix="  ",
+            )
+            if status == "stop":
+                audio_path.unlink(missing_ok=True)
+                return ("stop", "")
+            if status == "timeout" or rc != 0 or not self._resume_audio_valid(
+                    audio_path, duration):
+                audio_path.unlink(missing_ok=True)
+                detail = _ffmpeg_error_tail(err) if status == "ok" else "timeout"
+                self._fail(
+                    f"{self._status_prefix()}FAIL: audio pass failed ({detail.strip() or 'rc=' + str(rc)})"
+                )
+                return ("fail", "audio pass")
+
+        # ── Video segments ──
+        # Validate each segment ONCE; the pass below reads these results
+        # instead of re-probing (that cost six ffprobe spawns per reused
+        # segment before encoding resumed).
+        seg_valid = {
+            seg["index"]: self._resume_segment_valid(
+                _resume_segment_path(resume_dir, seg["index"]), seg["dur"])
+            for seg in seg_plan
+        }
+        reused = sum(1 for ok in seg_valid.values() if ok)
+        if reused:
+            self.log_msg.emit(
+                f"  Resume: {reused}/{len(seg_plan)} segments already "
+                f"encoded — continuing where the last run stopped."
+            )
+        for seg in seg_plan:
+            if self._stop:
+                return ("stop", "")
+            seg_path = _resume_segment_path(resume_dir, seg["index"])
+            if seg_valid[seg["index"]]:
+                continue
+            seg_path.unlink(missing_ok=True)
+            seg_cmd = [
+                self.env.ffmpeg_path,
+                "-ss", f"{seg['start']:.3f}",
+                "-i", str(encode_input),
+                "-t", f"{seg['dur']:.3f}",
+            ] + vf_scale_args + v_args + thread_args + [
+                "-an", "-y", str(seg_path),
+            ]
+            self._vlog(f"  Resume: segment {seg['index'] + 1}/{len(seg_plan)} "
+                       f"({seg['start']:.0f}s +{seg['dur']:.0f}s). CMD: {' '.join(seg_cmd)}")
+            try:
+                self._progress_base_seconds = seg["start"]
+                self._progress_total_seconds = duration
+                status, rc, _out, err = self._run_with_stop_check(
+                    seg_cmd, timeout=self.encode_timeout, log_prefix="  ",
+                )
+            finally:
+                self._progress_total_seconds = None
+                self._progress_base_seconds = 0.0
+            if status == "stop":
+                seg_path.unlink(missing_ok=True)
+                return ("stop", "")
+            if status == "timeout":
+                seg_path.unlink(missing_ok=True)
+                self._fail(
+                    f"{self._status_prefix()}FAIL: timeout on segment "
+                    f"{seg['index'] + 1}/{len(seg_plan)} "
+                    f"(exceeded {self.encode_timeout}s limit)"
+                )
+                self.log_msg.emit(
+                    f"  Finished segments are kept — the next run resumes "
+                    f"at segment {seg['index'] + 1}."
+                )
+                return ("fail", "segment timeout")
+            if rc != 0 or not seg_path.exists():
+                seg_path.unlink(missing_ok=True)
+                detail = _ffmpeg_error_tail(err)
+                self._fail(
+                    f"{self._status_prefix()}FAIL: segment "
+                    f"{seg['index'] + 1}/{len(seg_plan)} "
+                    f"(rc={rc}): {detail.strip()}"
+                )
+                self.log_msg.emit(
+                    f"  Finished segments are kept — the next run resumes "
+                    f"at segment {seg['index'] + 1}."
+                )
+                return ("fail", "segment encode")
+            _resume_manifest_save(resume_dir, manifest)
+
+        # ── Assemble: stream-copy concat (+ audio, chapters) ──
+        list_path = resume_dir / "concat.txt"
+        try:
+            with open(list_path, "w", encoding="utf-8") as fh:
+                for seg in seg_plan:
+                    fh.write(
+                        f"file '{_resume_segment_path(resume_dir, seg['index'])}'\n"
+                    )
+        except OSError as e:
+            shutil.rmtree(resume_dir, ignore_errors=True)
+            self._active_resume_dir = None
+            return ("unusable", f"cannot write concat list: {e}")
+
+        assemble_cmd = [
+            self.env.ffmpeg_path,
+            "-f", "concat", "-safe", "0", "-i", str(list_path),
+        ]
+        if has_audio:
+            assemble_cmd += ["-i", str(audio_path), "-map", "0:v:0",
+                             "-map", "1:a:0", "-map_chapters", "1"]
+        else:
+            assemble_cmd += ["-map", "0:v:0"]
+        assemble_cmd += ["-c", "copy"] + mux_flags + ["-y", str(output_f)]
+        self._vlog(f"  Resume: assembling {len(seg_plan)} segments. CMD: {' '.join(assemble_cmd)}")
+        status, rc, _out, err = self._run_with_stop_check(
+            assemble_cmd, timeout=max(600, self.encode_timeout),
+            log_prefix="  ",
+        )
+        if status == "stop":
+            output_f.unlink(missing_ok=True)
+            return ("stop", "")
+        if status == "timeout" or rc != 0 or not output_f.exists() \
+                or output_f.stat().st_size <= 1024:
+            output_f.unlink(missing_ok=True)
+            # Assembly is structural (stream copy) — a failure means the
+            # segmented path does not fit this input/container. Discard
+            # the cache and let the caller encode monolithically rather
+            # than failing the file over copy-stage quirks.
+            detail = _ffmpeg_error_tail(err) if status == "ok" else "timeout"
+            self._vlog(f"  Resume: assembly failed ({detail.strip() or rc}).")
+            shutil.rmtree(resume_dir, ignore_errors=True)
+            self._active_resume_dir = None
+            return ("unusable", f"assembly failed (rc={rc})")
+        return ("done", "")
+
+    def _ensure_temp_dir(self) -> Path:
+        """Create this worker's private temp subdir (0700) on demand."""
+        _mkdir_private(self._temp_dir)
+        return self._temp_dir
 
     def run(self):
         # v4.1.0: intelligent worker count + per-chunk thread cap.
@@ -4211,13 +5212,20 @@ class EncoderWorker(QThread):
             # v4.7.0: hybrid lane — the scheduler partitioned the queue.
             all_files = sorted(self.file_subset)
         else:
-            all_files = scan_input_files(self.in_dir, self.extensions)
+            all_files = scan_input_files(
+                self.in_dir, self.extensions, exclude_dir=self.out_dir
+            )
         total = len(all_files)
 
         if total == 0:
             self.log_msg.emit("INFO: No matching files found in source directory.")
             self.finished_queue.emit(0, 0)
             return
+
+        # Create the per-worker temp dir only once a queue is really
+        # running — see _worker_temp_dir (dry-run/cancelled starts must
+        # not leave directories behind).
+        self._ensure_temp_dir()
 
         # ── Mode banner ──
         # v4.2.1: mode banner is verbose-only. The user doesn't need
@@ -4227,7 +5235,7 @@ class EncoderWorker(QThread):
             if self._gpu_encoder:
                 self._vlog(
                     f"GPU encode: {self.video_codec.label} via "
-                    f"{self._gpu_encoder} (NVENC), CPU decode"
+                    f"{self._gpu_encoder} ({self._gpu_api.upper()}), CPU decode"
                 )
             elif self.use_ffmpeg_fallback:
                 self._vlog(
@@ -4253,6 +5261,10 @@ class EncoderWorker(QThread):
                     )
         self.log_msg.emit(f"Found {total} file(s) to process.")
         self._vlog(f"Temp dir: {self._temp_dir}")
+        # v4.13.0: prune stale resume caches before the queue starts, so
+        # an abandoned batch does not pin disk forever.
+        if self.resumable:
+            _resume_gc(log_fn=lambda m: self.log_msg.emit(m))
 
         # ── Pre-scan: show each file's source → output resolution ──
         # v4.2.1: resolution map is verbose-only.
@@ -4269,7 +5281,7 @@ class EncoderWorker(QThread):
         self._file_res_map: dict[Path, tuple] = {}  # file -> (src_w, src_h, out_w, out_h)
         if self.env.ffprobe_path:
             for f in all_files:
-                info = ffprobe_validate(f, self.env.ffprobe_path)
+                info = self._ffprobe_info(f)
                 sw, sh = None, None
                 if info:
                     for s in info.get("streams", []):
@@ -4305,7 +5317,7 @@ class EncoderWorker(QThread):
             invalid_count = 0
             invalid_samples: list[str] = []
             for f in all_files:
-                info = ffprobe_validate(f, self.env.ffprobe_path)
+                info = self._ffprobe_info(f)
                 if info is None:
                     invalid_count += 1
                     if len(invalid_samples) < 3:
@@ -4313,7 +5325,7 @@ class EncoderWorker(QThread):
                         invalid_samples.append(f"  {f.name}: {ft}" if ft else f"  {f.name}: (file type unknown)")
                 else:
                     has_video = any(s.get("codec_type") == "video" for s in info.get("streams", []))
-                    duration = float(info.get("format", {}).get("duration", 0))
+                    duration = _safe_duration_from_info(info) or 0.0
                     if has_video and duration >= 0.5:
                         valid_count += 1
                     else:
@@ -4364,57 +5376,56 @@ class EncoderWorker(QThread):
                     f"  {invalid_count} invalid file(s) will be skipped."
                 )
 
-        scale_filter = (
-            f"scale={self.resolution.width}:{self.resolution.height}:"
-            f"force_original_aspect_ratio=decrease:force_divisible_by=2,"
-            f"pad={self.resolution.width}:{self.resolution.height}:(ow-iw)/2:(oh-ih)/2"
-        ) if needs_scale else ""
+        scale_filter = inline_scale_filter(self.resolution) if needs_scale else ""
 
         # v6-06: Start keep-awake (systemd-inhibit + optional mouse nudge)
         self._encode_start_time = time.monotonic()
         self._keepawake.start()
         try:
-            for idx, file_path in enumerate(all_files, 1):
-                if self._stop:
-                    self.log_msg.emit("STOP: Aborted by user.")
-                    break
+            try:
+                for idx, file_path in enumerate(all_files, 1):
+                    if self._stop:
+                        self.log_msg.emit(
+                            "STOP: Aborted by user."
+                            if not self._aborted_by_failures else
+                            "ABORT: Stopped by consecutive-failure guard."
+                        )
+                        break
 
-                prev_success = self.success_count
-                prev_fail = self.fail_count
+                    # v6-06: Update keep-awake ETA before each file.
+                    # ETA = (avg time per file so far) × (remaining files)
+                    processed = idx - 1
+                    if processed > 0:
+                        elapsed = time.monotonic() - self._encode_start_time
+                        avg_per_file = elapsed / processed
+                        remaining = total - processed
+                        self._keepawake.update_eta(avg_per_file * remaining)
+                    else:
+                        self._keepawake.update_eta(None)  # unknown for first file
 
-                # v6-06: Update keep-awake ETA before each file.
-                # ETA = (avg time per file so far) × (remaining files)
-                processed = idx - 1
-                if processed > 0:
-                    elapsed = time.monotonic() - self._encode_start_time
-                    avg_per_file = elapsed / processed
-                    remaining = total - processed
-                    self._keepawake.update_eta(avg_per_file * remaining)
-                else:
-                    self._keepawake.update_eta(None)  # unknown for first file
-
-                self._process_one_file(file_path, idx, total, worker_count, needs_scale, scale_filter)
-
-                # v5-02: track consecutive failures with the same error pattern.
-                # After 3 consecutive same-pattern failures, auto-abort the queue.
-                if self.fail_count > prev_fail:
-                    # This file failed — extract the failure pattern from the
-                    # last log message (the DIAGNOSIS line or the FAIL line).
-                    # We use the first 80 chars as a coarse pattern fingerprint.
-                    # If the pattern matches the previous failure, increment the
-                    # consecutive counter; otherwise reset it.
-                    # (We can't access the log messages directly from here, so
-                    # we use a simpler heuristic: if the fail count increased
-                    # and the success count didn't, it's a failure. The pattern
-                    # is tracked via _last_fail_pattern set in _encode_one.)
-                    pass  # pattern tracking is handled in _process_one_file
-                elif self.success_count > prev_success:
-                    # Success resets the consecutive failure counter.
-                    self._consecutive_fail_count = 0
-                    self._last_fail_pattern = None
+                    try:
+                        self._process_one_file(file_path, idx, total, worker_count, needs_scale, scale_filter)
+                    except Exception as exc:
+                        # A worker thread has no caller to propagate to —
+                        # an unhandled per-file error must not kill the
+                        # queue (or the thread) silently.
+                        self.fail_count += 1
+                        self._fail_records.append(
+                            (file_path.name, f"internal error: {exc!r}")
+                        )
+                        self.log_msg.emit(
+                            f"{self._status_prefix()}FAIL: internal error — {exc!r}"
+                        )
+                        self._cleanup_current_temps()
 
             # ── Final cleanup pass: residual sweep ──
-            self._final_cleanup_sweep()
+            # (runs even when the loop above raised — hence except/finally
+            # below rather than a return inside the loop)
+            finally:
+                try:
+                    self._final_cleanup_sweep()
+                except Exception:
+                    pass  # cleanup is best-effort; never mask the summary
 
             # ── Deferred source deletion (only after all cleanup is done) ──
             if self._sources_to_delete:
@@ -4442,10 +5453,30 @@ class EncoderWorker(QThread):
                 self.log_msg.emit(
                     f"QUEUE COMPLETE. Success: {self.success_count}, Failed: {self.fail_count}."
                 )
-            self.finished_queue.emit(self.success_count, self.fail_count)
+            # v4.13.0: failure roll-up — the reason per failed file, so a
+            # finished queue answers "why" without scrolling back through
+            # the whole log.
+            records = getattr(self, "_fail_records", None) or []
+            if records:
+                self.log_msg.emit("  Failed files:")
+                shown = records[:10]
+                for name, reason in shown:
+                    self.log_msg.emit(f"    {name} — {reason}")
+                if len(records) > len(shown):
+                    self.log_msg.emit(
+                        f"    (+{len(records) - len(shown)} more — see log above)"
+                    )
+        except Exception as exc:
+            # Last resort: the UI's START/STOP/rebuild controls only
+            # unlock when finished_queue arrives — swallowing this
+            # exception without emitting would strand the window in
+            # "RUNNING..." forever.
+            self.log_msg.emit(f"INTERNAL ERROR: queue aborted — {exc!r}")
+            self.fail_count += 1
         finally:
             # v6-06: Always stop keep-awake, even if the encode loop crashed.
             self._keepawake.stop()
+            self.finished_queue.emit(self.success_count, self.fail_count)
 
     def _process_one_file(self, file_path, idx, total, worker_count, needs_scale, scale_filter):
         """Process a single file end-to-end (validate -> prepare -> encode -> verify).
@@ -4475,6 +5506,12 @@ class EncoderWorker(QThread):
         # v4.4.4: stash scale_filter so _encode_one can inject it into
         # av1an's --ffmpeg-filter-args when self.inline_scale is True.
         self._current_scale_filter = scale_filter or ""
+        # v4.13.0: reset per-file context (live-progress totals, active
+        # resume cache) — a stale value from the previous file must never
+        # leak into this one's encode.
+        self._progress_total_seconds = None
+        self._progress_base_seconds = 0.0
+        self._active_resume_dir = None
 
         # --- ffprobe pre-validation ---
         # _validate_file uses _status_prefix() for combined log lines,
@@ -4501,8 +5538,11 @@ class EncoderWorker(QThread):
         # --- Pre-scale / symlink + build output path ---
         prepared = self._prepare_input(file_path, src_w, src_h, needs_scale, scale_filter)
         if prepared is None:
-            # v5-02: prepare failure counts for consecutive-failure tracking.
-            self._check_consecutive_failures(file_path, accepted=False)
+            # v5-02: prepare failure counts for consecutive-failure tracking
+            # (but not on a user STOP — same guard as the encode-failure
+            # path below; a STOP is not a failure).
+            if not self._stop:
+                self._check_consecutive_failures(file_path, accepted=False)
             return  # _prepare_input already logged + cleaned up + incremented fail_count
         encode_input, output_f = prepared
 
@@ -4584,6 +5624,13 @@ class EncoderWorker(QThread):
             # ffmpeg path always cleans up explicitly at every exit
             # (av1an path already cleaned up via _encode_one's `finally`).
             self._cleanup_current_temps()
+        # v4.13.0: a verified output fulfills the resume data's purpose;
+        # a REJECTED one means the segments cannot be trusted either.
+        if accepted:
+            self._release_resume_cache()
+        elif getattr(self, "_active_resume_dir", None) is not None:
+            shutil.rmtree(self._active_resume_dir, ignore_errors=True)
+            self._active_resume_dir = None
         # accepted=True  -> success_count already incremented in _verify_and_finalize.
         # accepted=False -> fail_count already incremented + output unlinked there.
 
@@ -4623,6 +5670,31 @@ class EncoderWorker(QThread):
                 "(4) network mount is down."
             )
             self._stop = True
+            # run()'s loop banner distinguishes this from a user STOP.
+            self._aborted_by_failures = True
+
+    def _ffprobe_info(self, file_path: Path):
+        """ffprobe_validate with a per-worker (path, mtime) cache.
+
+        The pre-scan, pre-flight validation and _validate_file all probe
+        the same source file before any encoding starts; the cache turns
+        three subprocess spawns per file into one. Anything the worker
+        writes (outputs, segments) is probed directly, not through here.
+        """
+        if not self.env.ffprobe_path:
+            return None
+        try:
+            mtime = file_path.stat().st_mtime
+        except OSError:
+            return ffprobe_validate(file_path, self.env.ffprobe_path)
+        if self._ffprobe_cache is None:
+            self._ffprobe_cache = {}
+        key = (str(file_path), mtime)
+        if key not in self._ffprobe_cache:
+            self._ffprobe_cache[key] = ffprobe_validate(
+                file_path, self.env.ffprobe_path
+            )
+        return self._ffprobe_cache[key]
 
     def _validate_file(self, file_path):
         """ffprobe pre-validation. Returns (skip, info, src_w, src_h).
@@ -4641,7 +5713,7 @@ class EncoderWorker(QThread):
         src_w, src_h = (prescan[0], prescan[1]) if prescan else (None, None)
         info = None
         if self.env.ffprobe_path:
-            info = ffprobe_validate(file_path, self.env.ffprobe_path)
+            info = self._ffprobe_info(file_path)
         if info is None:
             if self.force:
                 # User-facing: force skips the validation gate, so the
@@ -4679,7 +5751,7 @@ class EncoderWorker(QThread):
                 self.fail_count += 1
                 return (True, None, None, None)
         else:
-            duration = float(info.get("format", {}).get("duration", 0))
+            duration = _safe_duration_from_info(info) or 0.0
             has_video = any(s.get("codec_type") == "video" for s in info.get("streams", []))
             if not has_video:
                 self.log_msg.emit(f"{self._status_prefix()}SKIP: no video stream")
@@ -4763,7 +5835,7 @@ class EncoderWorker(QThread):
                     self._cleanup_current_temps()
                     return None
                 if scale_status == "timeout":
-                    self.log_msg.emit(
+                    self._fail(
                         f"{self._status_prefix()}FAIL: pre-scale timeout "
                         f"(exceeded {self.encode_timeout}s limit)"
                     )
@@ -4777,9 +5849,9 @@ class EncoderWorker(QThread):
                     # v4.2.1: verbose-only
                     self._vlog(f"  Pre-scale OK ({scaled_size:.1f} MB intermediate)")
                 else:
-                    stderr_snip = (scale_err or "")[-200:]
+                    stderr_snip = _ffmpeg_error_tail(scale_err, max_chars=200)
                     # v4.2.1: keep user-facing FAIL but shorten; stderr verbose-only
-                    self.log_msg.emit(
+                    self._fail(
                         f"{self._status_prefix()}FAIL: pre-scale failed (rc={scale_rc})"
                     )
                     if stderr_snip.strip():
@@ -4790,7 +5862,7 @@ class EncoderWorker(QThread):
                     return None
             except (OSError, subprocess.SubprocessError) as e:
                 # v4.2.1: keep user-facing but shorten
-                self.log_msg.emit(f"{self._status_prefix()}FAIL: pre-scale error: {e}")
+                self._fail(f"{self._status_prefix()}FAIL: pre-scale error: {e}")
                 self._cleanup_current_temps()
                 self.fail_count += 1
                 return None
@@ -4907,6 +5979,11 @@ class EncoderWorker(QThread):
           - audio stream codec_name matches self.audio_profile.ffprobe_codec_name
             (when both the profile and the file have an audio stream)
           - if scaling was requested, output resolution matches the target
+          - v4.12.0: the output is COMPLETE — duration ≥95% of the source
+            where both probe, and a tail-packet probe finds data near the
+            claimed end (a partial file probes as the right codec, and an
+            MKV cut mid-write reports its full claimed duration in the
+            header, so codec matching alone cannot tell)
 
         Returns False (proceed with encode) otherwise — including when
         ffprobe is unavailable, the file is unreadable, or any codec
@@ -4947,6 +6024,20 @@ class EncoderWorker(QThread):
             actual_h = int(vstream.get("height", 0) or 0)
             if actual_w != self.resolution.width or actual_h != self.resolution.height:
                 return False
+        # Completeness check: a PARTIAL output (encode killed by timeout,
+        # OOM, power loss) still probes as the right codec — and an MKV cut
+        # mid-write reports its full claimed duration in the header — so
+        # codec matching alone would skip a truncated archive forever.
+        # This is the "large files never re-encode after one bad run" trap.
+        src_duration = (
+            ffprobe_duration(file_path, self.env.ffprobe_path)
+            if self.env.ffprobe_path else None
+        )
+        if not _output_is_complete(output_f, self.env.ffprobe_path, src_duration):
+            self._vlog(
+                f"  Existing output looks truncated (tail probe) — re-encoding."
+            )
+            return False
         return True
 
     def _can_ffmpeg_fallback(self) -> bool:
@@ -5008,18 +6099,24 @@ class EncoderWorker(QThread):
         # in the ffmpeg fallback path (where libsvtav1 is a library).
         v_params = self.video_codec.params_fn(self.crf, self.preset_val)
 
-        # Audio params: dual-pass normalization per file, or simple volume
+        # Audio params: dual-pass normalization per file, or simple volume.
+        # v4.12.0: libopus layout normalizer leads the chain (see
+        # OPUS_LAYOUT_FILTER) — DTS/EAC3/AC3 sources decode to 5.1(side),
+        # which libopus rejects outright.
         audio_parts = list(self.audio_profile.params)
+        af_chain = _audio_filter_chain(self.audio_profile)
         if abs(self.audio_level_db) > 0.01:
             per_file_gain = self._analyze_audio_loudness(file_path)
             if per_file_gain is not None and abs(per_file_gain) > 0.01:
-                audio_parts.extend(["-af", f"volume={per_file_gain:+.1f}dB"])
+                af_chain.append(f"volume={per_file_gain:+.1f}dB")
             else:
                 # Fallback to knob's static value if analysis failed
                 static_db = f"{self.audio_level_db:+.1f}".replace("+", "")
-                audio_parts.extend(["-af", f"volume={static_db}dB"])
+                af_chain.append(f"volume={static_db}dB")
                 # v4.2.1: verbose-only
                 self._vlog(f"  Audio: static gain {self.audio_level_db:+.1f} dB (analysis unavailable)")
+        if af_chain:
+            audio_parts.extend(["-af", ",".join(af_chain)])
 
         audio_str = " ".join(audio_parts)
 
@@ -5091,8 +6188,16 @@ class EncoderWorker(QThread):
                 return False
             if status == "timeout":
                 self.fail_count += 1
+                # Remove the partial output (same rationale as the ffmpeg
+                # timeout path — a truncated file probes as the right codec
+                # and would be skip-existing'd forever).
+                output_f.unlink(missing_ok=True)
                 # v4.2.1: keep user-facing timeout message but shorten it.
-                self.log_msg.emit(f"{self._status_prefix()}FAIL: timeout (exceeded {self.encode_timeout}s limit)")
+                self._fail(f"{self._status_prefix()}FAIL: timeout (exceeded {self.encode_timeout}s limit)")
+                self.log_msg.emit(
+                    f"  Long CPU encodes can exceed the limit — raise it with "
+                    f"--timeout SECONDS (currently {self.encode_timeout}s)."
+                )
                 return False
 
             # status == "ok" — wrap in CompletedProcess so the downstream
@@ -5115,7 +6220,7 @@ class EncoderWorker(QThread):
                     return True
                 else:
                     self.fail_count += 1
-                    self.log_msg.emit(
+                    self._fail(
                         f"{self._status_prefix()}FAIL: output too small ({out_size / 1024:.0f} KB)"
                     )
                     # Remove corrupt output
@@ -5240,8 +6345,8 @@ class EncoderWorker(QThread):
                     # files with sparse keyframes. This is the "works up until
                     # near the end, never saves chunks into a full file" bug.
                     # The encoder prints a SUMMARY block (it ran briefly on
-                    # partial data before the pipe broke), which previously
-                    # triggered the v6-03 "concat failure" misdiagnosis. The
+                    # partial data before the pipe broke), which looks like
+                    # a "concat failure" but is not one. The
                     # retry path switches to --chunk-method select which
                     # extracts frames one-by-one via VapourSynth's select()
                     # filter, avoiding the keyframe-alignment issue.
@@ -5291,8 +6396,8 @@ class EncoderWorker(QThread):
                     # down with the baffling "encoder crashed: exit
                     # status: 0" (exit 0 because the encode itself
                     # succeeded — on partial data). This was the dominant
-                    # large-file failure in the 2026-07-13 av1an log and
-                    # previously fell through to "Unknown av1an failure".
+                    # large-file failure in the 2026-07-13 av1an log; without
+                    # this entry it lands in "Unknown av1an failure".
                     (
                         "FRAME MISMATCH",
                         "av1an's chunk manifest expected a different frame count "
@@ -5407,11 +6512,10 @@ class EncoderWorker(QThread):
                 # same params). Cache the working method so subsequent files
                 # skip the wasted first attempt.
                 #
-                # v4.6.0: FRAME MISMATCH (chunk-extraction drift, see the
-                # error-pattern table) joins the y4m break as a drift
-                # symptom that select fixes — it was previously an
-                # "Unknown av1an failure" that went straight to the slow
-                # full-file ffmpeg fallback.
+                # FRAME MISMATCH (chunk-extraction drift, see the
+                # error-pattern table) is, like the y4m break, a drift
+                # symptom that select fixes; treated as unknown it would
+                # go straight to the slow full-file ffmpeg fallback.
                 #
                 # NOTE: Do NOT clean up _current_temps before the retry —
                 # encode_input (symlink or pre-scaled file) is in
@@ -5489,7 +6593,7 @@ class EncoderWorker(QThread):
                         # the av1an path — emitted when both av1an AND
                         # ffmpeg fallback failed. The user sees one line,
                         # not two.
-                        self.log_msg.emit(
+                        self._fail(
                             f"{self._status_prefix()}FAIL: av1an + ffmpeg both failed"
                         )
                         self._vlog(
@@ -5501,13 +6605,13 @@ class EncoderWorker(QThread):
                     # was set) or ffmpeg lacks the encoder.
                     self.fail_count += 1
                     # v4.4.2: emit user-facing FAIL here too.
-                    self.log_msg.emit(
+                    self._fail(
                         f"{self._status_prefix()}FAIL: av1an (no ffmpeg fallback available)"
                     )
                     return False
         except (OSError, subprocess.SubprocessError) as e:
             self.fail_count += 1
-            self.log_msg.emit(f"{self._status_prefix()}FAIL: system error: {e}")
+            self._fail(f"{self._status_prefix()}FAIL: system error: {e}")
             return False
         finally:
             # Always clean this file's temps before moving to next
@@ -5536,7 +6640,7 @@ class EncoderWorker(QThread):
                 self.resolution.width, self.resolution.height,
             ):
                 self.fail_count += 1
-                self.log_msg.emit(
+                self._fail(
                     f"{self._status_prefix()}FAIL: resolution verification failed "
                     f"(expected {self.resolution.width}x{self.resolution.height})"
                 )
@@ -5559,7 +6663,7 @@ class EncoderWorker(QThread):
 
         if not dur_ok:
             self.fail_count += 1
-            self.log_msg.emit(f"{self._status_prefix()}FAIL: duration mismatch{dur_info}")
+            self._fail(f"{self._status_prefix()}FAIL: duration mismatch{dur_info}")
             output_f.unlink(missing_ok=True)
             return False
 
@@ -5598,9 +6702,12 @@ class EncoderWorker(QThread):
         """
         for tf in self._current_temps:
             try:
-                if tf.is_dir():
+                if tf.is_dir() and not tf.is_symlink():
                     shutil.rmtree(str(tf), ignore_errors=True)
-                elif tf.exists():
+                elif tf.is_symlink() or tf.exists():
+                    # is_symlink() first: a DANGLING link (its target
+                    # already deleted) has exists() == False and was
+                    # leaked until the end-of-queue sweep.
                     tf.unlink()
             except Exception:
                 pass
@@ -5636,8 +6743,13 @@ class EncoderWorker(QThread):
                     pass
 
         # Safety-net sweep of user directories (for legacy temp files
-        # written by older versions that placed temps next to source files)
-        legacy_patterns = ["*.scaled_tmp.mkv", "*.av1an", "*_encodes", "*.*.av1an"]
+        # written by older versions that placed temps next to source files).
+        # ONLY this app's exact intermediate filename — broader globs
+        # (an earlier version swept "*_encodes" and "*.av1an" here) matched
+        # user files this app did not create, and in hybrid mode both
+        # lanes share in_dir/out_dir, so a lane sweeping "*.av1an" at
+        # queue end races the other lane's live av1an work dir.
+        legacy_patterns = ["*.scaled_tmp.mkv"]
         for search_dir in (self.in_dir, self.out_dir):
             if not search_dir.is_dir():
                 continue
@@ -5676,8 +6788,32 @@ class EncoderWorker(QThread):
             return None
         if abs(self.audio_level_db) < 0.01:
             return None  # knob is at 0 — no normalization requested
+        if self._stop:
+            return None  # STOP was clicked — skip the (long) analysis pass
+        # The av1an retry + ffmpeg-fallback paths can each re-enter here for
+        # the SAME file; the gain for a given (file, target) never changes,
+        # so measure once per file instead of re-decoding the full track.
+        cache = getattr(self, "_loudness_cache", None)
+        if cache is None:
+            cache = self._loudness_cache = {}
+        cached = cache.get((str(file_path), self.audio_level_db), False)
+        if cached is not False:
+            return cached
 
         target_lufs = self.audio_level_db  # knob value IS the target LUFS
+
+        # v4.12.0: scale the analysis budget with the content. loudnorm
+        # processes at ~40-90x realtime (it resamples to 192 kHz and runs
+        # its dynamics processor on every sample), so a flat 120s cap
+        # timed out every source longer than ~1h40m — exactly the movie
+        # cohort — silently degrading them all to the static knob gain.
+        # (Measured: 2h stereo AAC needs ~140s even on a 28-thread Xeon.)
+        # 30x is a conservative floor; the cap bounds a wedged analysis.
+        analysis_timeout = 120
+        if self.env.ffprobe_path:
+            duration = ffprobe_duration(file_path, self.env.ffprobe_path)
+            if duration and duration > 0:
+                analysis_timeout = min(1800, max(120, int(duration / 30) + 60))
 
         try:
             # Pass 1: analyze current loudness
@@ -5697,7 +6833,8 @@ class EncoderWorker(QThread):
                 "-f", "null", "-",
             ]
             res = subprocess.run(
-                analysis_cmd, capture_output=True, text=True, timeout=120,
+                analysis_cmd, capture_output=True, text=True,
+                timeout=analysis_timeout,
             )
 
             # Parse the JSON stats from stderr (loudnorm prints to stderr)
@@ -5706,6 +6843,7 @@ class EncoderWorker(QThread):
             # Find the JSON block
             json_match = re.search(r'\{[^{}]*"input_i"[^{}]*\}', stderr, re.DOTALL)
             if not json_match:
+                cache[(str(file_path), self.audio_level_db)] = None
                 return None
 
             stats = json.loads(json_match.group())
@@ -5716,6 +6854,7 @@ class EncoderWorker(QThread):
 
             # If file is already silent or near-silent, skip
             if input_i <= -70:
+                cache[(str(file_path), self.audio_level_db)] = None
                 return None
 
             # Compute the gain loudnorm would apply
@@ -5737,6 +6876,7 @@ class EncoderWorker(QThread):
                 f"(gain {gain_db:+.1f} dB, peak {input_tp:.1f} -> "
                 f"{input_tp + gain_db:.1f} dBTP)"
             )
+            cache[(str(file_path), self.audio_level_db)] = gain_db
             return gain_db
 
         except (OSError, subprocess.SubprocessError, ValueError) as e:
@@ -5805,17 +6945,23 @@ class EncoderWorker(QThread):
                 "-y",
                 str(tmp_out),
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True)
+            # Same stop/timeout harness as the encoders: a mux on a slow
+            # network mount must answer the STOP button and the per-file
+            # timeout, not block the worker indefinitely.
+            status, rc, _out, err = self._run_with_stop_check(
+                cmd, timeout=self.encode_timeout, log_prefix="  ",
+            )
 
-            if res.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 0:
-                output.unlink()
-                tmp_out.rename(output)
+            if status == "ok" and rc == 0 and tmp_out.exists() and tmp_out.stat().st_size > 0:
+                # os.replace is atomic — the unlink+rename pair it
+                # replaces left no output behind if rename raised.
+                os.replace(tmp_out, output)
                 self.log_msg.emit(
                     f"  SUBS: Muxed {self.subtitle_lang} sub ({sub_codec}) into {output.name}"
                 )
             else:
                 tmp_out.unlink(missing_ok=True)
-                tail = (res.stderr or "")[-200:]
+                tail = (err or "")[-200:]
                 self.log_msg.emit(f"  SUBS WARN: Remux failed for {output.name}: {tail}")
         except (OSError, subprocess.SubprocessError) as e:
             tmp_out.unlink(missing_ok=True)
@@ -5993,19 +7139,31 @@ class SourceBuildWorker(QThread):
         ``prepend=True`` places ``value`` first so it shadows any existing
         entry (e.g. ~/.local/bin must shadow /usr/bin, libiamf's
         PKG_CONFIG_PATH must shadow the system pkgconfig dir); default
-        appends (e.g. extending PATH with ~/.cargo/bin). Caller is
-        responsible for any idempotency check (matches the original
-        per-site ``if x not in existing:`` pattern). rstrip(":") on
-        prepend avoids a trailing colon when ``var`` was previously unset.
+        appends (e.g. extending PATH with ~/.cargo/bin). Idempotent per
+        PATH-style component — a substring ``in`` check false-positives
+        when an existing entry merely contains the new path
+        (``/x/.local/lib-extra`` contains ``/x/.local/lib``) and would
+        skip a needed prepend.
         """
-        existing = self._build_env.get(var, "")
+        parts = [p for p in self._build_env.get(var, "").split(":") if p]
+        if value in parts:
+            return
         if prepend:
-            self._build_env[var] = f"{value}:{existing}".rstrip(":")
+            parts.insert(0, value)
         else:
-            self._build_env[var] = f"{existing}:{value}" if existing else value
+            parts.append(value)
+        self._build_env[var] = ":".join(parts)
 
     def _run_cmd(self, cmd, cwd=None, timeout=600, label=""):
-        """Run a command, log output, return (returncode, combined_output)."""
+        """Run a command, log output, return (returncode, combined_output).
+
+        Between commands the build honours stop(): a cancel (or window
+        close) aborts at the next command boundary instead of running
+        the remaining git clones/compiles to completion.
+        """
+        if self._stop:
+            self.log_msg.emit("  (build stopped by request)")
+            raise Exception("build stopped by request")
         self.log_msg.emit(f"  $ {' '.join(cmd[:6])}{'...' if len(cmd)>6 else ''}")
         try:
             r = subprocess.run(cmd, capture_output=True, text=True,
@@ -6109,7 +7267,16 @@ class SourceBuildWorker(QThread):
             # mutation's intent (cargo from pacman lives there).
             self._extend_env("PATH", "/usr/bin")
             self._extend_env("PATH", str(Path.home() / ".cargo" / "bin"))
-            if not shutil.which("cargo") and self.build_av1an:
+            # shutil.which consults os.environ["PATH"] only — the
+            # ~/.cargo/bin entry just added to the BUILD env (a rustup
+            # install on a GUI session whose PATH lacks it) must count,
+            # matching _build_av1an's own lookup.
+            _cargo_findable = (
+                shutil.which("cargo")
+                or (Path.home() / ".cargo" / "bin" / "cargo").exists()
+                or (Path("/usr/bin/cargo")).exists()
+            )
+            if not _cargo_findable and self.build_av1an:
                 self.log_msg.emit("  FATAL: cargo not found after deps install. Aborting.")
                 self.build_done.emit(False, "Rust/cargo not available")
                 return
@@ -6138,20 +7305,21 @@ class SourceBuildWorker(QThread):
             # The git VapourSynth installs self-contained into the user
             # site-packages (module + libs + plugins). av1an dlopens
             # libvapoursynth-script from there, so both LD_LIBRARY_PATH
-            # and PYTHONPATH must include it.
-            local_lib = str(Path.home() / ".local" / "lib")
-            existing_ld = self._build_env.get("LD_LIBRARY_PATH", "")
-            if local_lib not in existing_ld:
-                self._extend_env("LD_LIBRARY_PATH", local_lib, prepend=True)
+            # and PYTHONPATH must include it. (_extend_env is already
+            # component-idempotent — no per-site guard needed.)
+            self._extend_env(
+                "LD_LIBRARY_PATH", str(Path.home() / ".local" / "lib"),
+                prepend=True,
+            )
             user_site = self._vs_user_site()
             if user_site and (user_site / "vapoursynth" / "libvsscript.so").exists():
-                vs_dir = str(user_site / "vapoursynth")
-                if vs_dir not in self._build_env.get("LD_LIBRARY_PATH", ""):
-                    self._extend_env("LD_LIBRARY_PATH", vs_dir, prepend=True)
-                if str(user_site) not in self._build_env.get("PYTHONPATH", ""):
-                    self._extend_env("PYTHONPATH", str(user_site), prepend=True)
+                self._extend_env(
+                    "LD_LIBRARY_PATH", str(user_site / "vapoursynth"),
+                    prepend=True,
+                )
+                self._extend_env("PYTHONPATH", str(user_site), prepend=True)
                 self.log_msg.emit(
-                    f"  Runtime env: LD_LIBRARY_PATH/PYTHONPATH include {vs_dir}"
+                    f"  Runtime env: LD_LIBRARY_PATH/PYTHONPATH include {user_site / 'vapoursynth'}"
                 )
 
             self.log_msg.emit("")
@@ -6500,17 +7668,13 @@ class SourceBuildWorker(QThread):
             raise Exception(f"cmake install libiamf failed:\n{out[-500:]}")
 
         # Make libiamf discoverable: PKG_CONFIG_PATH and LD_LIBRARY_PATH
+        # (_extend_env is component-idempotent — no per-site guard needed)
         pc_dir = local_prefix / "lib" / "pkgconfig"
         if pc_dir.exists():
-            existing_pkgs = self._build_env.get("PKG_CONFIG_PATH", "")
-            if str(pc_dir) not in existing_pkgs:
-                self._extend_env("PKG_CONFIG_PATH", str(pc_dir), prepend=True)
-                self.log_msg.emit(f"  Added {pc_dir} to PKG_CONFIG_PATH")
+            self._extend_env("PKG_CONFIG_PATH", str(pc_dir), prepend=True)
+            self.log_msg.emit(f"  Added {pc_dir} to PKG_CONFIG_PATH")
 
-        lib_dir = local_prefix / "lib"
-        existing_ld = self._build_env.get("LD_LIBRARY_PATH", "")
-        if str(lib_dir) not in existing_ld:
-            self._extend_env("LD_LIBRARY_PATH", str(lib_dir), prepend=True)
+        self._extend_env("LD_LIBRARY_PATH", str(local_prefix / "lib"), prepend=True)
 
         self.log_msg.emit(f"  libiamf installed to {local_prefix}/")
 
@@ -7018,7 +8182,7 @@ class RadioKnob(QWidget):
         unit: str = "",
         color: tuple = (42, 130, 218),
         num_ticks: int = 17,
-        tick_labels: list[str] | None = None,
+        num_labels: int = 0,
         snap_ticks: bool = False,
         compact: bool = False,
     ):
@@ -7030,7 +8194,10 @@ class RadioKnob(QWidget):
         self.unit = unit
         self.color = QColor(*color)
         self.num_ticks = num_ticks
-        self.tick_labels = tick_labels
+        # How many value labels to draw around the arc (0 = none). Text
+        # is DERIVED from the values at the drawn positions — see
+        # paintEvent.
+        self.num_labels = num_labels
         self.snap_ticks = snap_ticks
         self._dragging = False
         self.compact = compact
@@ -7082,6 +8249,29 @@ class RadioKnob(QWidget):
             v = self._snap(v)
         return v
 
+    def _point_on_arc(self, cx: float, cy: float, r: float,
+                      angle_qt: float) -> QPointF:
+        """Point at *angle_qt* on a circle — Qt's drawArc frame.
+
+        Qt angles: 0° = 3 o'clock, positive = counter-clockwise, and the
+        widget's y axis points DOWN, so the position is
+        (cx + r·cos θ, cy − r·sin θ). Ticks, the pointer, the glow dot
+        and the arc itself all derive their positions from THIS one
+        frame — an earlier version computed ticks/pointer/glow as
+        (−sin θ, cos θ), a reflection that put the painted pointer at
+        1 o'clock while the arc's active tip sat at 8 o'clock, and made
+        the pointer sit opposite the cursor while dragging.
+        """
+        rad = math.radians(angle_qt)
+        return QPointF(cx + r * math.cos(rad), cy - r * math.sin(rad))
+
+    def _format_tick(self, v: float) -> str:
+        """Label text for a tick value. The + sign appears only on scales
+        that cross zero (the LUFS knob reads +6, not 6; CRF stays 18)."""
+        if v > 0 and self.min_val < 0:
+            return f"{v:+.0f}"
+        return f"{v:.0f}"
+
     # --- Painting ---
 
     def paintEvent(self, event):
@@ -7124,33 +8314,29 @@ class RadioKnob(QWidget):
         for i in range(self.num_ticks):
             t = i / (self.num_ticks - 1) if self.num_ticks > 1 else 0
             tick_angle = self._val_to_angle(self.min_val + t * (self.max_val - self.min_val))
-            tick_rad = tick_angle * math.pi / 180.0
-            ox = cx + (outer_r + 12 * s) * (-1) * math.sin(tick_rad)
-            oy = cy + (outer_r + 12 * s) * (-1) * (-math.cos(tick_rad))
-            ix_ = cx + (outer_r + 3 * s) * (-1) * math.sin(tick_rad)
-            iy_ = cy + (outer_r + 3 * s) * (-1) * (-math.cos(tick_rad))
+            outer_pt = self._point_on_arc(cx, cy, outer_r + 12 * s, tick_angle)
+            inner_pt = self._point_on_arc(cx, cy, outer_r + 3 * s, tick_angle)
             p.setPen(QPen(QColor(130, 130, 130), tick_w))
-            p.drawLine(QPointF(ix_, iy_), QPointF(ox, oy))
+            p.drawLine(inner_pt, outer_pt)
 
-        # Tick labels (if provided)
-        if self.tick_labels:
+        # Tick labels (if requested). Label TEXT is derived from the tick
+        # VALUE at each drawn position — a hand-written label list placed
+        # at evenly-indexed ticks lied about both scales (the CRF knob
+        # labeled tick 26 as "28" and tick 42 as "52"). Positions span
+        # the whole arc INCLUDING both endpoint ticks.
+        if self.num_labels:
+            n_labels = min(self.num_labels, self.num_ticks)
             p.setFont(QFont("Sans", max(5, int(7 * s))))
             p.setPen(QColor(160, 160, 160))
-            step = max(1, self.num_ticks // len(self.tick_labels))
-            label_idx = 0
-            for i in range(0, self.num_ticks, step):
-                if label_idx >= len(self.tick_labels):
-                    break
-                t = i / (self.num_ticks - 1) if self.num_ticks > 1 else 0
-                tick_angle = self._val_to_angle(self.min_val + t * (self.max_val - self.min_val))
-                tick_rad = tick_angle * math.pi / 180.0
-                lx = cx + (outer_r + 24 * s) * (-1) * math.sin(tick_rad)
-                ly = cy + (outer_r + 24 * s) * (-1) * (-math.cos(tick_rad))
-                txt = self.tick_labels[label_idx]
-                fm = QFontMetrics(p.font())
+            fm = QFontMetrics(p.font())
+            for li in range(n_labels):
+                t = (li / (n_labels - 1)) if n_labels > 1 else 0.0
+                v = self.min_val + t * (self.max_val - self.min_val)
+                tick_angle = self._val_to_angle(v)
+                lpt = self._point_on_arc(cx, cy, outer_r + 24 * s, tick_angle)
+                txt = self._format_tick(v)
                 tw = fm.horizontalAdvance(txt)
-                p.drawText(QPointF(lx - tw / 2, ly + 2 * s), txt)
-                label_idx += 1
+                p.drawText(QPointF(lpt.x() - tw / 2, lpt.y() + 2 * s), txt)
 
         # --- Knob body (dark brushed aluminum) ---
         knob_grad = QRadialGradient(cx - 6 * s, cy - 6 * s, knob_r * 1.3)
@@ -7171,13 +8357,11 @@ class RadioKnob(QWidget):
 
         # --- Indicator line (pointer) ---
         ptr_angle = self._val_to_angle(self._value)
-        ptr_rad = ptr_angle * 3.14159265 / 180.0
         ptr_len = knob_r - 8 * s
-        px = cx + ptr_len * (-1) * math.sin(ptr_rad)
-        py = cy + ptr_len * (-1) * (-math.cos(ptr_rad))
+        ptr_pt = self._point_on_arc(cx, cy, ptr_len, ptr_angle)
         p.setPen(QPen(QColor(255, 255, 255, 220), max(1, 2.5 * s),
                      Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        p.drawLine(QPointF(cx, cy), QPointF(px, py))
+        p.drawLine(QPointF(cx, cy), ptr_pt)
 
         # --- Center cap dot ---
         cap_r = max(2, 5 * s)
@@ -7190,14 +8374,13 @@ class RadioKnob(QWidget):
 
         # --- Glow dot at arc tip ---
         glow_r = max(3, 10 * s)
-        glow_x = cx + outer_r * (-1) * math.sin(ptr_rad)
-        glow_y = cy + outer_r * (-1) * (-math.cos(ptr_rad))
-        glow = QRadialGradient(glow_x, glow_y, glow_r * 1.2)
+        glow_pt = self._point_on_arc(cx, cy, outer_r, ptr_angle)
+        glow = QRadialGradient(glow_pt.x(), glow_pt.y(), glow_r * 1.2)
         glow.setColorAt(0.0, QColor(self.color.red(), self.color.green(), self.color.blue(), 200))
         glow.setColorAt(1.0, QColor(self.color.red(), self.color.green(), self.color.blue(), 0))
         p.setBrush(QBrush(glow))
         p.setPen(Qt.PenStyle.NoPen)
-        p.drawEllipse(QPointF(glow_x, glow_y), glow_r, glow_r)
+        p.drawEllipse(glow_pt, glow_r, glow_r)
 
         p.end()
 
@@ -7248,18 +8431,22 @@ class RadioKnob(QWidget):
         cy = self.height() / 2 - 4 * self._s
         dx = pos.x() - cx
         dy = pos.y() - cy
-        angle = math.degrees(math.atan2(dx, -dy))  # 0=north, CW positive
+        # Qt drawArc frame (0° = 3 o'clock, CCW positive): atan2(−dy, dx)
+        # because the widget's y axis points down.
+        angle = math.degrees(math.atan2(-dy, dx))
         if angle < 0:
-            angle += 360
-        # Clamp to arc range: 210..510 (which is 210..360 and 0..150)
-        # Our arc: 210 degrees to -90 (=270) degrees clockwise
-        if angle < 210 and angle > 150:
-            # Dead zone at bottom (between 150 and 210)
-            # Push to nearest end
-            angle = 210 if abs(angle - 210) < abs(angle - 510) else 510
-        if angle > 360:
-            angle -= 360  # normalize back to 0..360
-        self.setValue(self._angle_to_val(angle))
+            angle += 360  # 0..360
+        # Travel clockwise from the arc start (210°) to the click: 0 =
+        # min endpoint, 300 = max endpoint, 300..360 = the dead zone at
+        # the bottom of the dial.
+        offset = (self._arc_start - angle) % 360
+        span = abs(self._arc_span)
+        if offset > span:
+            # Dead zone — push to whichever end is closer. (An earlier
+            # version compared against 510 here, a value angle can never
+            # reach, so the max end was unreachable from the dead zone.)
+            offset = span if (offset - span) < (360 - offset) else 0.0
+        self.setValue(self._angle_to_val(self._arc_start - offset))
 
 # ════════════════════════════════════════════════════════════════════════════
 # ═══ ui_window ═══
@@ -7290,6 +8477,9 @@ class OpenCodecMaster(QMainWindow):
         self.workers: list[EncoderWorker] = []
         self._hybrid_pending = 0
         self._hybrid_totals = [0, 0]
+        # Idempotency set for _on_finished's safety-net double delivery
+        # (finished_queue emit + QThread.finished — see _set_workers).
+        self._finalized_workers: set[int] = set()
         self.env: EnvProbe | None = None
         # CLI overrides recorded by launch_gui(). The env probe runs
         # ~500ms after the event loop starts (QTimer at the bottom of
@@ -7299,8 +8489,18 @@ class OpenCodecMaster(QMainWindow):
         self._pending_av1an_flags: dict = {}
         self._pending_deletes: list[Path] = []
 
+        # v4.13.0: session transcript — every _log line is teed to a file
+        # so failures stay diagnosable after the window closes. Started
+        # before the UI so construction-time messages are captured too.
+        self._session_log = SessionLog()
+        log_path = self._session_log.start()
+        self._log_buffer: list[str] = []
+
         self._apply_mmd3_theme()
         self._build_ui()
+
+        if log_path is not None:
+            self._log(f"Session log: {log_path}")
 
         # Probe environment after UI is up
         QTimer.singleShot(500, self._probe_and_init)
@@ -7439,7 +8639,7 @@ class OpenCodecMaster(QMainWindow):
             unit="CRF",
             color=(212, 170, 80),
             num_ticks=18,
-            tick_labels=["18", "28", "38", "52"],
+            num_labels=4,
             snap_ticks=True,
             compact=True,
         )
@@ -7453,7 +8653,7 @@ class OpenCodecMaster(QMainWindow):
             unit="dB",
             color=(64, 208, 96),
             num_ticks=27,
-            tick_labels=["-20", "-10", "0", "+6"],
+            num_labels=4,
             snap_ticks=True,
             compact=True,
         )
@@ -7550,6 +8750,24 @@ class OpenCodecMaster(QMainWindow):
             "Default OFF for compatibility."
         )
         opt_row.addWidget(self.inline_scale_check)
+
+        # v4.13.0: resumable-encoding toggle — UI equivalent of
+        # --no-resume (inverted: the box is the feature, the flag turns
+        # it off). Default ON: long CPU encodes checkpoint every segment
+        # so an interrupted run finishes where it left off.
+        self.resume_check = QCheckBox("Resumable (checkpoints)")
+        self.resume_check.setChecked(True)
+        self.resume_check.setToolTip(
+            "Encode long files as checkpointed segments (10-minute\n"
+            "default). If the encode is interrupted — STOP, timeout,\n"
+            "crash, power loss — the next run finishes from where it\n"
+            "stopped instead of restarting a multi-hour encode.\n"
+            "Checkpoints live in ~/.cache/OpenTranscode/resume/ and are\n"
+            "deleted once the output verifies (or after 14 days unused).\n"
+            "Applies to the CPU ffmpeg path for files longer than twice\n"
+            "the segment length."
+        )
+        opt_row.addWidget(self.resume_check)
 
         # v4.6.0: ENGINE selector — Auto (GPU if available) / GPU / CPU.
         # Auto uses the NVENC hardware encoder for the selected codec
@@ -7706,6 +8924,25 @@ class OpenCodecMaster(QMainWindow):
         )
         self.btn_about.clicked.connect(self._show_license_dialog)
         btn_lay.addWidget(self.btn_about)
+
+        # v4.14.0: RELEASE PARTIALS — abandon interrupted-encode
+        # checkpoints on demand. Checkpoints free themselves when an
+        # output verifies and expire after 14 days, but a deliberately
+        # abandoned encode (settings changed, queue cancelled, disk
+        # needed now) should not wait for the GC.
+        self.btn_release = QPushButton("  x  RELEASE PARTIALS")
+        self.btn_release.setObjectName("btnStop")
+        self.btn_release.setFixedHeight(40)
+        self.btn_release.setToolTip(
+            "Delete every resumable-encode checkpoint (interrupted\n"
+            "encodes saved in ~/.cache/OpenTranscode/resume/).\n"
+            "Use this to abandon partial transcodes you do not want:\n"
+            "the disk space comes back immediately and those files\n"
+            "restart from zero if you ever encode them again.\n"
+            "Finished outputs are NOT touched."
+        )
+        self.btn_release.clicked.connect(self._on_release_partials)
+        btn_lay.addWidget(self.btn_release)
         root.addLayout(btn_lay)
 
         # ── Footer ──
@@ -7894,12 +9131,12 @@ class OpenCodecMaster(QMainWindow):
             (_is_flac_in_webm,   "WARNING",
              "FLAC in WebM is rarely supported by players. Consider MKV instead."),
             (_is_vp9_in_mp4,     "WARNING",
-             "VP9 in MP4 has uneven player support. WebM is the canonical VP9 container."),
+             "VP9 in MP4 has uneven player support. WebM is the native VP9 container."),
             (_is_theora_in_mp4_webm, "INCOMPATIBLE",
              f"Theora cannot be muxed into {container.ext.upper()} — "
-             f"the muxer rejects it. Use OGV (canonical) or MKV."),
+             f"the muxer rejects it. Use OGV (native) or MKV."),
             (_is_theora_in_mkv,  "WARNING",
-             "Theora in MKV is valid but unusual — OGV is the canonical "
+             "Theora in MKV is valid but unusual — OGV is the native "
              "Theora container."),
             (_is_non_theora_in_ogv, "INCOMPATIBLE",
              "Ogg/OGV only muxes Theora video — switch the VIDEO codec to "
@@ -7999,6 +9236,11 @@ class OpenCodecMaster(QMainWindow):
                 line_edit.setText(path)
 
     def _log(self, msg: str):
+        # v4.13.0: tee every line to the session log file so a finished
+        # (or crashed) session leaves a diagnosable transcript on disk.
+        session_log = getattr(self, "_session_log", None)
+        if session_log is not None:
+            session_log.write(msg)
         # Guard against signals (combo currentIndexChanged, knob valueChanged,
         # etc.) firing during __init__ before self.log_box has been
         # constructed. Without this, the first addItem() on any combo
@@ -8046,14 +9288,22 @@ class OpenCodecMaster(QMainWindow):
         self._pending_av1an_flags[key] = self._FLAG_UNSET
 
     def _flush_cli_flags(self) -> None:
-        """Apply pending CLI overrides onto the freshly probed env."""
+        """Apply pending CLI overrides onto the freshly probed env.
+
+        The overrides are deliberately NOT cleared afterwards: the env is
+        re-probed after a from-git rebuild, and a fresh probe would
+        otherwise silently revert every --use-av1an/--verbose/--engine/
+        --timeout... setting the session started with. Re-applying after
+        each probe keeps the user's choices authoritative for the whole
+        session; UI edits write through _set_cli_flag so they re-apply
+        the same way.
+        """
         flags = self.env.av1an_flags
         for key, value in self._pending_av1an_flags.items():
             if value is self._FLAG_UNSET:
                 flags.pop(key, None)
             else:
                 flags[key] = value
-        self._pending_av1an_flags.clear()
 
     def _probe_and_init(self):
         self.env = probe_environment()
@@ -8163,7 +9413,7 @@ class OpenCodecMaster(QMainWindow):
     def _show_license_banner(self) -> None:
         """Log the active-component license summary once at startup.
 
-        SEI CERT MSC04-C: license text lives in exactly one canonical
+        SEI CERT MSC04-C: license text lives in exactly one
         location (LICENSE_NOTICES); this method only formats it.
         """
         notices = active_license_notices(self.env)
@@ -8390,10 +9640,9 @@ class OpenCodecMaster(QMainWindow):
             else:
                 # Smoke test failed for an unexpected reason (encoder binary
                 # missing, concat method unsupported, av1an panicked, etc.).
-                # Previously this was logged as "non-fatal" and the encode
-                # proceeded anyway — which produced the "chunks but never
-                # saves a file" symptom because every file then failed at
-                # the same point. Now we treat unknown smoke failures as
+                # Proceeding past it produces the "chunks but never saves a
+                # file" symptom, because every file then fails at the same
+                # point. Unknown smoke failures are therefore treated as
                 # hard blocks and offer the user ffmpeg fallback if the
                 # selected codec is available, otherwise abort.
                 self._log(f"  FAIL: av1an smoke test failed:")
@@ -8427,6 +9676,17 @@ class OpenCodecMaster(QMainWindow):
             # dependency, no chunk-method selection, no SvtAv1EncApp CLI
             # quirks. Single-pass ffmpeg per file.
             self._log("Encode mode: ffmpeg-only (default). Pass --use-av1an for chunk-parallel.")
+            use_ffmpeg_fallback = True
+        else:
+            # use_av1an with NO av1an binary (and none of the smoke-test
+            # branches above ran). Starting the queue here would build a
+            # worker with use_ffmpeg_fallback=False and no av1an_path —
+            # every file failing at spawn. Force the ffmpeg path, which
+            # the encoder-availability check below then validates.
+            self._log(
+                "Encode mode: av1an requested but no av1an binary found — "
+                "using ffmpeg-only."
+            )
             use_ffmpeg_fallback = True
 
         codec_idx = self.codec_combo.currentIndex()
@@ -8476,6 +9736,13 @@ class OpenCodecMaster(QMainWindow):
             self.env.av1an_flags["inline_scale"] = self.inline_scale_check.isChecked()
             if self.inline_scale_check.isChecked():
                 self._log("Inline scale: enabled (no intermediate file for scaling).")
+        # v4.13.0: resumable checkpoints — always write the UI state (the
+        # CLI --no-resume pre-unchecks the box, so round-trips like the
+        # other toggles).
+        if hasattr(self, "resume_check"):
+            self.env.av1an_flags["resumable"] = self.resume_check.isChecked()
+            if not self.resume_check.isChecked():
+                self._log("Resumable: disabled — interrupted encodes restart from zero.")
 
         # v4.7.0: kwargs shared by every lane of the queue (single
         # worker, or the GPU + CPU lanes in hybrid mode).
@@ -8502,6 +9769,7 @@ class OpenCodecMaster(QMainWindow):
                 self.btn_run.setText("RUNNING...")
                 self.btn_stop.setEnabled(True)
                 self.btn_rebuild.setEnabled(False)
+                self.btn_release.setEnabled(False)
                 for w in self.workers:
                     w.start()
                 return
@@ -8520,6 +9788,7 @@ class OpenCodecMaster(QMainWindow):
         self.btn_run.setText("RUNNING...")
         self.btn_stop.setEnabled(True)
         self.btn_rebuild.setEnabled(False)
+        self.btn_release.setEnabled(False)
         self.worker.start()
 
     @Slot()
@@ -8545,26 +9814,69 @@ class OpenCodecMaster(QMainWindow):
     @Slot()
     def _on_gpu_profile_changed(self, index: int):
         """v4.8.0: persist the GPU capability-profile selection so both
-        the engine resolution and the rebuild dep tree pick it up."""
+        the engine resolution and the rebuild dep tree pick it up.
+
+        v4.14.1: the functional smoke results in env.gpu cover the
+        AUTO-MATCHED profile only. When the user forces a DIFFERENT
+        profile, its API's encoders get smoke-tested here — otherwise
+        resolve_gpu_encoder treats the selection as non-functional (it
+        never is, having never been tested) and silently encodes on the
+        CPU despite the explicit selection.
+        """
         if not getattr(self, "env", None):
             return  # UI build phase — env probe hasn't run yet
         if index <= 0:
             self.env.av1an_flags["gpu_profile"] = "auto"
             return
-        self.env.av1an_flags["gpu_profile"] = GPU_PROFILES[index - 1].key
-        self._log(f"GPU profile: {GPU_PROFILES[index - 1].key}")
+        profile = GPU_PROFILES[index - 1]
+        self.env.av1an_flags["gpu_profile"] = profile.key
+        self._log(f"GPU profile: {profile.key}")
+        gpu = getattr(self.env, "gpu", None)
+        if gpu is None or profile.key == gpu.profile_key:
+            return  # same profile the probe already smoke-tested
+        ffmpeg_bin = self.env.ffmpeg_path
+        if not ffmpeg_bin or profile.api not in ("vaapi", "qsv"):
+            return
+        self._log(f"GPU profile: live-testing {profile.key} encoders...")
+        if profile.api == "vaapi":
+            results, details = _smoke_vaapi(ffmpeg_bin, profile)
+        else:
+            results, details = _smoke_qsv(ffmpeg_bin, profile)
+        gpu.functional.update(results)
+        gpu.details.update(details)
+        ok = [e for e, works in results.items() if works]
+        if ok:
+            self._log(f"GPU profile: {profile.key} usable — {', '.join(ok)}")
+        else:
+            first = next((d for d in details.values() if d), "")
+            self._log(
+                f"GPU profile: {profile.key} encoders NOT usable"
+                f"{f' — {first}' if first else ''} (falls back to CPU)"
+            )
 
     def _set_workers(self, workers: list) -> None:
         """v4.7.0: register the active lane worker(s) and wire their
         signals. STOP iterates every lane; _on_finished aggregates the
-        per-lane summaries into one."""
+        per-lane summaries into one.
+
+        QThread.finished is wired alongside finished_queue as a safety
+        net: the worker emits finished_queue on its normal exits (and
+        from its last-resort except/finally), but a worker that dies
+        before even entering that harness must still re-enable the
+        transport — _on_finished is idempotent per worker, so a double
+        delivery (normal emit + thread finish) is harmless.
+        """
         self.workers = list(workers)
         self._hybrid_pending = len(self.workers)
         self._hybrid_totals = [0, 0]
+        self._finalized_workers = set()
         for w in self.workers:
             w.log_msg.connect(self._log)
             w.progress_msg.connect(self._on_progress)
             w.finished_queue.connect(self._on_finished)
+            w.finished.connect(
+                lambda ok=0, fail=0, wr=w: self._on_finished(ok, fail, worker=wr)
+            )
 
     def _start_hybrid(self, common: dict, use_ffmpeg_fallback: bool,
                       use_av1an: bool) -> bool:
@@ -8576,16 +9888,15 @@ class OpenCodecMaster(QMainWindow):
         False (with a logged reason) when hybrid cannot apply; the caller
         falls back to a single-lane queue.
         """
-        import copy as _copy
-        import dataclasses as _dc
-
-
         gpu_enc, _gpu_api = resolve_gpu_encoder("gpu", common["video_codec"], self.env)
         if not gpu_enc:
             self._log("Hybrid: no functional NVENC encoder for this codec family.")
             return False
 
-        files = scan_input_files(common["in_dir"], common["extensions"])
+        files = scan_input_files(
+            common["in_dir"], common["extensions"],
+            exclude_dir=common["out_dir"],
+        )
         if len(files) < 2:
             self._log("Hybrid: fewer than 2 encodable files — one lane is faster than scheduling.")
             return False
@@ -8617,8 +9928,12 @@ class OpenCodecMaster(QMainWindow):
         # CPU lane budget: hold back threads for the GPU lane's
         # decode/scale/mux processes, then let the lane self-budget its
         # av1an workers / ffmpeg threads from the reduced topology.
-        cpu_env = _copy.copy(self.env)
-        cpu_env.cpu = _dc.replace(
+        # copy.copy shares av1an_flags with the GPU lane — and workers
+        # DO write runtime decisions into it (the select-fallback retry
+        # sets chunk_method_override), so give the CPU lane its own dict.
+        cpu_env = copy.copy(self.env)
+        cpu_env.av1an_flags = dict(self.env.av1an_flags or {})
+        cpu_env.cpu = dataclasses.replace(
             self.env.cpu, logical_threads=plan.cpu_budget_threads
         )
 
@@ -8755,13 +10070,20 @@ class OpenCodecMaster(QMainWindow):
             self._log("  NOTE: ffmpeg build takes 10-20 min. App must be restarted after.")
         self.btn_run.setEnabled(False)
         self.btn_rebuild.setEnabled(False)
+        self.btn_release.setEnabled(False)
         self.btn_stop.setEnabled(False)
         self.status_label.setText("Building from git... (see log)")
 
         self._build_worker = SourceBuildWorker(
             build_vs=build_vs, build_av1an=build_av1an,
             build_ffmpeg_iamf=build_ffmpeg_iamf,
-            gpu_profile_key=self.env.av1an_flags.get("gpu_profile", "auto"),
+            # env is None until the startup probe lands (~500 ms); the
+            # rebuild button is live from construction, so a click in
+            # that window must not raise into the slot.
+            gpu_profile_key=(
+                self.env.av1an_flags.get("gpu_profile", "auto")
+                if self.env is not None else "auto"
+            ),
         )
         self._build_worker.log_msg.connect(self._log)
         self._build_worker.build_done.connect(self._on_build_done)
@@ -8779,23 +10101,44 @@ class OpenCodecMaster(QMainWindow):
             # Ensure LD_LIBRARY_PATH is set in the main process too.
             #
             # INTENTIONAL os.environ mutation (the ONE kept after the
-            # v3-08 refactor). SourceBuildWorker no longer mutates
+            # v3-08 refactor). SourceBuildWorker does not mutate
             # os.environ — it accumulates env changes in its private
             # self._build_env dict and passes that to subprocess.run.
             # But that dict dies with the worker thread. The UI thread
             # must update its OWN os.environ so the next
             # probe_environment() call — which spawns ffmpeg/av1an
             # subprocesses that inherit os.environ — can dlopen the
-            # freshly-built VapourSynth / libiamf shared libraries from
-            # ~/.local/lib. Without this, the rebuilt binaries would
-            # fail to load their dependent libs.
-            local_lib = str(Path.home() / ".local" / "lib")
-            existing_ld = os.environ.get("LD_LIBRARY_PATH", "")
-            if local_lib not in existing_ld:
-                os.environ["LD_LIBRARY_PATH"] = f"{local_lib}:{existing_ld}".rstrip(":")
+            # freshly-built VapourSynth / libiamf shared libraries.
+            # The writes mirror SourceBuildWorker.run's "runtime env"
+            # block exactly: ~/.local/lib AND the VS user-site dir on
+            # LD_LIBRARY_PATH, the user site on PYTHONPATH — copying
+            # only the ~/.local half (the v4.14.0 behavior) left the
+            # smoke test below unable to dlopen libvapoursynth-script,
+            # sending successful builds down the "restart the app"
+            # branch.
+            def _env_prepend(var: str, value: str) -> None:
+                parts = [p for p in os.environ.get(var, "").split(":") if p]
+                if value in parts:
+                    return
+                os.environ[var] = ":".join([value] + parts)
 
-            # Re-probe environment with fresh data
+            _env_prepend("LD_LIBRARY_PATH", str(Path.home() / ".local" / "lib"))
+            try:
+                user_site = site.getusersitepackages()
+            except Exception:
+                user_site = None
+            if user_site:
+                vs_dir = Path(user_site) / "vapoursynth"
+                if (vs_dir / "libvsscript.so").exists():
+                    _env_prepend("LD_LIBRARY_PATH", str(vs_dir))
+                    _env_prepend("PYTHONPATH", str(user_site))
+
+            # Re-probe environment with fresh data, then re-apply the
+            # session's CLI/UI overrides — a bare probe would silently
+            # revert --use-av1an / --verbose / --engine / --timeout to
+            # defaults for the rest of the session.
             self.env = probe_environment()
+            self._flush_cli_flags()
 
             # Run smoke test again to verify the fix
             if self.env.av1an_path and self.env.ffmpeg_path:
@@ -8838,8 +10181,13 @@ class OpenCodecMaster(QMainWindow):
             self._log("Try running the build manually in a terminal, or use ffmpeg fallback.")
             self.status_label.setText("Build failed — check log")
 
-        self.btn_run.setEnabled(True)
+        # Gate START on the fresh probe, not unconditionally: a box whose
+        # probe found no ffmpeg must keep START disabled (same rule as
+        # _probe_and_init) instead of gaining a button that starts a
+        # queue with no encoder behind it.
+        self.btn_run.setEnabled(bool(self.env and self.env.ffmpeg_path))
         self.btn_rebuild.setEnabled(True)
+        self.btn_release.setEnabled(True)
 
     @Slot()
     def _manual_rebuild(self):
@@ -8890,9 +10238,17 @@ class OpenCodecMaster(QMainWindow):
         self.status_label.setText(f"Processing {current}/{total}: {filename}")
 
     @Slot(int, int)
-    def _on_finished(self, ok: int, fail: int):
+    def _on_finished(self, ok: int, fail: int, worker=None):
         # v4.7.0: hybrid lanes finish independently — aggregate the
         # per-lane summaries and only finalize when the LAST lane exits.
+        # The safety-net QThread.finished connection (see _set_workers)
+        # can deliver a second callback for the same worker; the
+        # finalized-worker set makes that a no-op instead of a
+        # double-counted lane.
+        if worker is not None:
+            if id(worker) in self._finalized_workers:
+                return
+            self._finalized_workers.add(id(worker))
         if len(self.workers) > 1:
             self._hybrid_totals[0] += ok
             self._hybrid_totals[1] += fail
@@ -8906,9 +10262,15 @@ class OpenCodecMaster(QMainWindow):
             ok, fail = self._hybrid_totals
             self._hybrid_totals = [0, 0]
 
+        # Re-enable the whole transport row. When a queue starts, START,
+        # REBUILD and RELEASE are all disabled together — leaving
+        # REBUILD/RELEASE off here (the v4.14.0 behavior) locked both
+        # for the rest of the session after the first finished batch.
         self.btn_run.setEnabled(True)
         self.btn_run.setText("START PROCESSING")
         self.btn_stop.setEnabled(False)
+        self.btn_rebuild.setEnabled(True)
+        self.btn_release.setEnabled(True)
         self.status_label.setText(f"Done — {ok} succeeded, {fail} failed")
 
         if fail > 0:
@@ -8917,12 +10279,92 @@ class OpenCodecMaster(QMainWindow):
             self._log(f"All {ok} file(s) archived successfully.")
 
     @Slot()
+    def _on_release_partials(self):
+        """v4.14.0: abandon interrupted-encode checkpoints on demand.
+
+        Checkpoints self-release when an output verifies and expire after
+        14 days; this button is for the deliberate "I'm not finishing
+        these — give me the disk back now" case. Confirms with the size
+        involved, and refuses while a queue is running (dropping an
+        active encode's cache would strand its partial work silently).
+        """
+        if any(w.isRunning() for w in self.workers):
+            self._log(
+                "RELEASE: refused — a queue is running. STOP the queue "
+                "first; deleting the active encode's checkpoints mid-file "
+                "would strand its partial work."
+            )
+            return
+        count, total = _resume_cache_stats()
+        if count == 0:
+            self._log(
+                "RELEASE: no partial transcodes to abandon "
+                "(resume cache is empty)."
+            )
+            return
+        size_mb = total / 1_048_576
+        reply = QMessageBox.question(
+            self, "Release Partial Transcodes",
+            f"Abandon {count} interrupted encode checkpoint set(s) "
+            f"holding {size_mb:.1f} MB?\n\n"
+            f"Those encodes will restart from zero if you ever run them "
+            f"again. Finished outputs are not touched.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            self._log("RELEASE: cancelled — checkpoints kept.")
+            return
+        removed, freed = _resume_release_all()
+        self._log(
+            f"RELEASE: abandoned {removed} checkpoint set(s), "
+            f"freed {freed / 1_048_576:.1f} MB. Interrupted files will "
+            f"restart from zero on their next encode."
+        )
+
+    @Slot()
     def _stop_process(self):
         if any(w.isRunning() for w in self.workers):
             self._log("STOP: Exiting queue after current file finishes...")
             for w in self.workers:
                 w.stop()
             self.btn_stop.setEnabled(False)
+
+    def closeEvent(self, event):
+        """Tear down worker threads before the window dies.
+
+        Without this, closing the window mid-encode lets app.exec()
+        return while EncoderWorker / SourceBuildWorker QThreads are
+        still running — Qt then aborts the process ("QThread: Destroyed
+        while thread is still running"), the workers' cleanup (deferred
+        source deletion, temp sweep) never runs, and live ffmpeg/av1an
+        children are orphaned. Ask the threads to stop, give them a
+        bounded grace period, then close the session log and accept.
+        """
+        for w in getattr(self, "workers", []):
+            try:
+                if w.isRunning():
+                    w.stop()
+            except RuntimeError:
+                pass
+        deadline = time.monotonic() + 10
+        for w in getattr(self, "workers", []):
+            try:
+                w.wait(max(0, int((deadline - time.monotonic()) * 1000)))
+            except RuntimeError:
+                pass
+        build_worker = getattr(self, "_build_worker", None)
+        if build_worker is not None:
+            try:
+                if build_worker.isRunning():
+                    build_worker.stop()
+                build_worker.wait(10000)
+            except RuntimeError:
+                pass
+        log = getattr(self, "_session_log", None)
+        if log is not None:
+            log.close()
+        super().closeEvent(event)
 
 
 
@@ -8941,7 +10383,9 @@ def launch_gui(argv: list[str] | None = None, force: bool = False,
                timeout: int = 86400,
                inline_scale: bool = False,
                engine: str = "auto",
-               gpu_profile: str = "auto") -> int:
+               gpu_profile: str = "auto",
+               resume: bool = True,
+               resume_segment: int = 600) -> int:
     """Create the QApplication, show the OpenCodecMaster window, run the Qt event loop.
 
     This is the GUI entry point invoked by ``cli.main()`` when no
@@ -8971,7 +10415,7 @@ def launch_gui(argv: list[str] | None = None, force: bool = False,
     (preventing the thread-oversubscription hard-lock on high-core-
     count machines). When set, the values are stored on
     ``env.av1an_flags`` and picked up by EncoderWorker.__init__'s
-    fallback path — no ui_window.py code changes needed beyond this
+    fallback path — no UI code changes needed beyond this
     launch_gui signature.
 
     v4.2.0: *use_av1an* opts INTO the av1an chunk-parallel path. The
@@ -9049,6 +10493,16 @@ def launch_gui(argv: list[str] | None = None, force: bool = False,
     if inline_scale and hasattr(window, "inline_scale_check"):
         window.inline_scale_check.setChecked(True)
         window._log("Inline scale: enabled via --inline-scale (no intermediate for scaling).")
+    # v4.13.0: --no-resume / --resume-segment. Same round-trip contract:
+    # the flag pre-unchecks the UI box, and the box is re-read at encode
+    # time so a manual toggle still wins.
+    window._set_cli_flag("resumable", bool(resume))
+    window._set_cli_flag("resume_segment_seconds", int(resume_segment))
+    if not resume and hasattr(window, "resume_check"):
+        window.resume_check.setChecked(False)
+        window._log("Resumable: disabled via --no-resume — interrupted encodes restart from zero.")
+    if resume_segment != 600:
+        window._log(f"Resume checkpoint segment: {resume_segment}s (via --resume-segment).")
     # v4.6.0: --engine (auto|gpu|cpu). "auto" (default) uses the NVENC
     # GPU encoder when the selected codec family has one and the live
     # encode test passed. Pre-selects the ENGINE combo so the user sees
@@ -9070,19 +10524,10 @@ def launch_gui(argv: list[str] | None = None, force: bool = False,
         window._log(f"Engine: {engine.upper()} (via --engine).")
     else:
         window._set_cli_flag("engine", "auto")
-        if window.env is None:
-            # Probe has not run yet — the GPU verdict lands in the log
-            # when _probe_and_init completes.
-            window._log("Engine: auto — GPU verdict follows the environment probe.")
-        else:
-            gpu = getattr(window.env, "gpu", None)
-            if gpu is not None and gpu.has_gpu:
-                window._log(
-                    f"Engine: auto — GPU detected ({gpu.name or 'NVIDIA'}), "
-                    f"NVENC ready: {', '.join(gpu.usable_encoders)}."
-                )
-            else:
-                window._log("Engine: auto — no usable GPU encoder, CPU encoders will be used.")
+        # The probe has not run yet at this point (it is a 500ms QTimer
+        # inside app.exec()) — the GPU verdict lands in the log when
+        # _probe_and_init completes.
+        window._log("Engine: auto — GPU verdict follows the environment probe.")
     window.show()
     return sys.exit(app.exec())
 
@@ -9091,19 +10536,18 @@ def launch_gui(argv: list[str] | None = None, force: bool = False,
 # ════════════════════════════════════════════════════════════════════════════
 """Command-line interface for opentranscode.
 
-Provides three flags:
+Provides these flags:
   - ``--version``      — print the package version and exit (0).
   - ``--dry-run``      — probe the environment, run the av1an VSScript
     smoke test if av1an is available, print a report, and exit. Does
     NOT launch the GUI and does NOT encode anything.
   - ``--verify-only PATH`` — re-verify an existing output file's size,
     resolution, and duration via ffprobe, without re-encoding.
+  - ``--release``      — abandon every interrupted-encode checkpoint
+    and exit (the CLI form of the RELEASE PARTIALS button).
 
-With no flag, ``main()`` defers to ``ui_window.launch_gui()``.
-
-Heavy imports (``env_probe``, ``ffprobe_utils``, ``ui_window``) are
-deferred into the bodies of ``run_dry_run`` / ``run_verify_only`` /
-the no-flag branch so that ``--version`` does not pull in PySide6.
+With no flag, ``main()`` defers to ``launch_gui()``. Running the script
+(``python open-transcode.py [flags]``) goes through ``main()``.
 """
 
 
@@ -9128,6 +10572,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--verify-only", metavar="PATH",
         help="Re-verify an existing output file (size, resolution, "
              "duration checks) without re-encoding",
+    )
+    # v4.14.0: --release abandons every resumable-encode checkpoint and
+    # exits — the CLI equivalent of the RELEASE PARTIALS button, for
+    # reclaiming the disk without launching the GUI.
+    parser.add_argument(
+        "--release", action="store_true",
+        help="Delete every interrupted-encode checkpoint "
+             "(~/.cache/OpenTranscode/resume/) and exit. Abandoned files "
+             "restart from zero on their next encode; finished outputs "
+             "are not touched.",
     )
     # v5-01: --force pre-checks the "Force (skip validation)" checkbox in
     # the GUI. This is a convenience flag — the checkbox can also be toggled
@@ -9270,6 +10724,25 @@ def build_parser() -> argparse.ArgumentParser:
              "older av1an/VapourSynth builds. Enable for large files "
              "with scaling to save disk + an extra encode pass.",
     )
+    # v4.13.0: resumable encoding. Long CPU encodes checkpoint every
+    # segment; an interrupted run (STOP, timeout, crash, power loss)
+    # finishes from where it stopped instead of restarting from zero.
+    # Checkpoints live in ~/.cache/OpenTranscode/resume/ and are deleted
+    # once the output verifies (or after 14 days unused). --no-resume
+    # restores the old restart-from-zero behavior.
+    parser.add_argument(
+        "--no-resume", dest="resume", action="store_false", default=True,
+        help="Disable resumable checkpoint encoding (default: ON). With "
+             "checkpoints, an interrupted encode finishes from where it "
+             "stopped on the next run; without them it restarts from "
+             "zero.",
+    )
+    parser.add_argument(
+        "--resume-segment", type=int, metavar="SECONDS", default=600,
+        help="Checkpoint segment length for resumable encoding "
+             "(default 600 = 10 minutes). Smaller segments resume "
+             "finer-grained but add concat overhead; the minimum is 30s.",
+    )
     # v4.6.0: --engine selects the video encode engine. "auto" (default)
     # uses the NVENC hardware encoder for the selected codec family when
     # the environment probe's live encode test proved it works; "gpu"
@@ -9292,7 +10765,8 @@ def build_parser() -> argparse.ArgumentParser:
              "to CPU otherwise. GPU encodes run via single-pass ffmpeg "
              "— av1an never drives NVENC.",
     )
-    # v4.8.0: force a GPU capability profile (see gpu_profiles.py for
+    # v4.8.0: force a GPU capability profile (see the gpu_profiles
+    # section for
     # the combined generation entries). "auto" matches the detected card.
     parser.add_argument(
         "--gpu-profile", default="auto",
@@ -9313,9 +10787,6 @@ def run_dry_run(
     threads_per_worker: int | None = None,
 ) -> int:
     """Run the dry-run: probe env + smoke test, print report, return exit code."""
-    # Deferred imports so --version never pulls in PySide6 or runs the
-    # environment probe.
-
     print(f"opentranscode {__version__} — dry-run environment probe")
     print("=" * 60)
 
@@ -9335,7 +10806,7 @@ def run_dry_run(
 
     # v4.1.0: --max-workers / --threads-per-worker are stored on
     # env.av1an_flags so EncoderWorker picks them up via __init__'s
-    # fallback path (no ui_window.py code changes needed).
+    # fallback path (no UI code changes needed).
     if max_workers is not None:
         env.av1an_flags["max_workers"] = max_workers
     if threads_per_worker is not None:
@@ -9479,9 +10950,35 @@ def run_verify_only(path: str) -> int:
     return 0 if size > 0 else 1
 
 
+def run_release() -> int:
+    """v4.14.0: abandon every resumable-encode checkpoint and exit.
+
+    The CLI equivalent of the RELEASE PARTIALS button — reclaims the
+    checkpoint disk without launching the GUI. Safe by construction: it
+    only touches paths inside the resume cache root.
+    """
+    count, total = _resume_cache_stats()
+    if count == 0:
+        print("release: no partial transcodes to abandon "
+              "(resume cache is empty).")
+        return 0
+    removed, freed = _resume_release_all()
+    print(f"release: abandoned {removed} interrupted-encode checkpoint "
+          f"set(s), freed {freed / 1_048_576:.1f} MB.")
+    print("  Those encodes restart from zero if run again. "
+          "Finished outputs were not touched.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point. Returns the process exit code."""
-    args = build_parser().parse_args(argv)
+    """CLI entry point. Returns the process exit code.
+
+    Arguments this parser does not know (Qt's own, such as ``-style`` or
+    ``-platform``) are passed on to QApplication.
+    """
+    if argv is None:
+        argv = sys.argv[1:]
+    args, qt_args = build_parser().parse_known_args(argv)
     if args.version:
         print(f"opentranscode {__version__}")
         return 0
@@ -9493,14 +10990,16 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.verify_only:
         return run_verify_only(args.verify_only)
+    if args.release:
+        return run_release()
     # No flag (or --force) — launch GUI. --force pre-checks the Force
     # checkbox; the user can still toggle it in the UI.
-    # v4.0.0: --chunk-method sets env.av1an_flags["chunk_method_override"]
-    # before the GUI launches so every EncoderWorker picks it up.
-    # v4.1.0: --max-workers / --threads-per-worker do the same — stored
-    # on env.av1an_flags and picked up by EncoderWorker.__init__'s
-    # fallback path (no ui_window.py changes needed).
+    # --chunk-method sets env.av1an_flags["chunk_method_override"] before
+    # the GUI launches so every EncoderWorker picks it up;
+    # --max-workers / --threads-per-worker are stored on env.av1an_flags
+    # the same way and read by EncoderWorker.__init__.
     return launch_gui(
+        [sys.argv[0], *qt_args],
         force=args.force,
         chunk_method=args.chunk_method,
         max_workers=args.max_workers,
@@ -9512,16 +11011,15 @@ def main(argv: list[str] | None = None) -> int:
         inline_scale=args.inline_scale,
         engine=args.engine,
         gpu_profile=args.gpu_profile,
+        resume=args.resume,
+        resume_segment=args.resume_segment,
     )
 
 
 # ── Entry point ──
-# The original 4.8.1 launcher entry: open the GUI directly. No CLI
-# parsing here — flags (--version/--dry-run/--engine/...) belong to the
-# package path (`python -m opentranscode`, installed command). CLI args
-# passed to this script are ignored, exactly as before.
+# main() handles the CLI flags (--version / --dry-run / --verify-only /
+# --release exit without a window); with none of those it opens the GUI
+# through launch_gui, the one bootstrap path, so SessionLog ordering and
+# window setup cannot drift between entry modes.
 if __name__ == "__main__":
-    app = QApplication(sys.argv)
-    window = OpenCodecMaster()
-    window.show()
-    sys.exit(app.exec())
+    sys.exit(main())

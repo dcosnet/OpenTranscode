@@ -319,8 +319,8 @@ class TestChunkFailurePatterns:
         return w, logs, calls, result
 
     def test_frame_mismatch_triggers_select_retry(self, mock_env, tmp_path):
-        """FRAME MISMATCH (frames land in av1an's STDOUT) previously fell
-        to 'Unknown av1an failure'; now it retries with select."""
+        """FRAME MISMATCH (frames land in av1an's STDOUT) retries with
+        select instead of landing in 'Unknown av1an failure'."""
         w, logs, calls, result = self._encode_one_with_mocks(
             mock_env, tmp_path, _FRAME_MISMATCH_STDOUT, _FRAME_MISMATCH_STDERR,
         )

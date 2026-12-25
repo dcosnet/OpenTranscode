@@ -73,7 +73,13 @@ def test_workers_get_distinct_temp_dirs(opentranscode_module, mock_env, tmp_path
     assert worker2._temp_dir.parent == tmp_path
     assert worker1._temp_dir.name == "worker-11111"
     assert worker2._temp_dir.name == "worker-22222"
-    # Both subdirs should actually exist on disk (the constructor creates
-    # them with mode=0o700 per SEI CERT FIO09-C).
-    assert worker1._temp_dir.exists()
-    assert worker2._temp_dir.exists()
+    # v4.14.1: construction only COMPUTES the path — the directory is
+    # created lazily when the queue runs (a dry-run probe or cancelled
+    # start must not leave directories behind). _ensure_temp_dir is the
+    # on-demand creator (mode=0o700 per SEI CERT FIO09-C).
+    assert not worker1._temp_dir.exists()
+    worker1._ensure_temp_dir()
+    worker2._ensure_temp_dir()
+    assert worker1._temp_dir.is_dir()
+    assert worker2._temp_dir.is_dir()
+    assert not worker1._temp_dir.samefile(worker2._temp_dir)

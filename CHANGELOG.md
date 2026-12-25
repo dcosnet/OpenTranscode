@@ -2,6 +2,334 @@
 
 All notable changes to OpenTranscode. Versions follow semantic versioning.
 
+## [4.14.2] — 2026-12-19
+
+### Fixed
+- **The command line works.** Running `open-transcode.py` always opened
+  the GUI and handed every argument to Qt, so the documented flags
+  (`--version`, `--dry-run`, `--verify-only`, `--release`, `--engine`,
+  `--use-av1an`, `--timeout`, ...) had no effect and `--version` opened a
+  window. The script now runs through `main()`: the exit-only flags print
+  and exit, the rest set the GUI's starting options, and arguments the
+  parser does not know (`-style`, `-platform`) still reach Qt.
+
+### Changed
+- Comments state what the code does instead of narrating fixes; "canonical"
+  replaced throughout (OGV/WebM are the *native* containers in the
+  compatibility messages).
+- README: CLI section describes the script itself.
+
+## [4.14.1] — 2026-09-30
+
+### Fixed — production hardening pass
+
+A full review of the single file (encoder worker, GPU probe, UI
+lifecycle, CLI) turned up latent defects the mock-based suite could not
+see; this release fixes them without changing the single-file design or
+any default behavior.
+
+**Encoding correctness**
+- **Scaled ffmpeg/GPU encodes of aspect-mismatched sources no longer
+  fail verification.** The default encode path scaled with
+  `force_original_aspect_ratio=decrease` but never padded, so a 4:3
+  source targeted at 1080p produced a 1440×1080 frame that the ±2px
+  resolution gate rejected — a full encode wasted per file, on every
+  run. All paths (ffmpeg, GPU/VAAPI, segmented resume, av1an pre-scale
+  and inline-scale) now build their filter from one
+  `inline_scale_filter()` helper: scale + pad to the exact canvas.
+- **`--timeout 0` now means "no timeout"** as documented, instead of
+  killing every encode after one second.
+- **Intel QSV hardware encoding works.** The preset map emitted
+  `very_fast` (underscore); ffmpeg only accepts `veryfast` — every QSV
+  smoke test failed and QSV silently fell back to CPU. The NVENC preset
+  table is also consolidated into `encoder_quality_args()` so smoke
+  tests and encodes cannot drift apart.
+- `float("N/A")` on ffprobe durations ("duration": "N/A" is legal
+  ffprobe output) crashed the worker thread; parsing goes through
+  `_safe_duration_from_info()`.
+
+**Robustness / hang elimination**
+- The live-tail drainer threads now keep draining after a log emit
+  fails. They used to exit, leaving the encode's pipes undrained —
+  the child then blocked on a full pipe and the queue hung until the
+  24h timeout.
+- `run()` is exception-safe end to end: a per-file internal error is
+  logged and counted, the queue continues, and `finished_queue` is
+  emitted from a `finally` — the UI can no longer stay stuck in
+  "RUNNING..." because a worker raised. The UI additionally wires
+  `QThread.finished` as a belt-and-braces reset.
+- The subtitle mux runs through the same stop/timeout harness as the
+  encoders and finalizes with an atomic `os.replace` (the old
+  unlink+rename pair destroyed a verified encode if the rename raised).
+- The loudness analysis pass honours STOP and caches its per-file gain
+  (retries used to re-decode the full audio track up to 3× per file).
+- `scan_input_files()` excludes the output tree: a nested out_dir
+  previously re-encoded the previous run's own `*_archived.mkv`
+  outputs — generation after generation.
+- The legacy cleanup sweep only removes this app's exact
+  `*.scaled_tmp.mkv` intermediates; the old `*_encodes` / `*.av1an`
+  globs could delete user files and race the other hybrid lane.
+- Reused resume segments are probed once, not twice, before encoding
+  resumes; the resume manifest is written atomically (tmp + rename).
+- A tail-packet probe failure no longer counts as "file truncated" —
+  a transient ffprobe error forced a full re-encode of a valid archive.
+- `KeepAwake`'s systemd-inhibit child sets `PR_SET_PDEATHSIG` (a
+  hard-crashed app previously left `sleep infinity` holding the block
+  lock until reboot), actually inhibits lid-close as its comment
+  claimed, and cannot raise out of `stop()`.
+- Stopped/killed children are reaped (no zombie per STOP); broken
+  temp symlinks are cleaned up.
+
+**GPU probe honesty**
+- The probe no longer bails before AMD/Intel detection when the ffmpeg
+  build lacks NVENC — VAAPI/QSV testing was unreachable on exactly
+  those machines. `usable_encoders`/`has_gpu`/failure details cover
+  every API, so a working `hevc_vaapi` box reports "GPU ready" instead
+  of "no hardware encoder".
+- Forcing a GPU profile in the UI live-tests that profile's encoders
+  (previously the selection was silently treated as non-functional
+  because only the auto-matched profile was ever smoke-tested).
+- lspci GPU names parse from the last colon (the bus address was
+  leaking into the name); `RX 580`-class Polaris cards match
+  `amd-gcn` instead of RDNA; `vszip` no longer counts as a source
+  indexer; VAAPI/QSV smoke failures carry their first stderr line
+  into the startup banner.
+
+**UI lifecycle**
+- REBUILD FROM GIT and RELEASE PARTIALS re-enable after a queue
+  finishes (both were dead for the rest of the session after the first
+  batch).
+- Closing the window stops and joins encoder/build threads and closes
+  the session log — no more "QThread: Destroyed while thread is still
+  running" aborts or orphaned ffmpeg children.
+- A finished from-git rebuild no longer drops the session's CLI flags
+  (`--use-av1an`, `--verbose`, engine, timeout, ...) on its re-probe,
+  applies the same runtime env the build worker set (VapourSynth
+  user-site libs), and gates START on the fresh probe.
+- REBUILD can be cancelled: `SourceBuildWorker.stop()` is now honoured
+  between build commands.
+- Hybrid lanes get separate `av1an_flags` dicts (one lane's runtime
+  select-fallback leaked into the other).
+- The RadioKnob widget uses one angle convention for the arc, ticks,
+  pointer and drag mapping (the painted pointer used to sit mirrored
+  from the arc and opposite the cursor), the dead-zone snap can reach
+  both ends, and tick labels are derived from the values at their
+  positions — the CRF knob labeled tick 26 as "28" and tick 42 as "52".
+
+**Housekeeping**
+- Duplicate header imports collapsed; dead code removed
+  (`EnvProbe.ready`, unused loudnorm flag scaffolding, the write-only
+  resume "progress" field, unreachable launch branch); per-file ffprobe
+  results are cached (three probes per file → one); the worker temp
+  dir is created when a queue starts, not at construction (dry-runs no
+  longer leave directories behind); colon-joined env vars are compared
+  per component, not by substring; `scripts/build-ffmpeg-nvenc-matched.sh`
+  resolves the newest matching nv-codec-headers tag instead of
+  hardcoding a patch level.
+- README: stale `opentranscode/` package-layout references corrected;
+  `--gpu-profile` and `--inline-scale` documented in the CLI table.
+
+## [4.14.0] — 2026-09-29
+
+### Added — RELEASE PARTIALS: abandon checkpoints on demand
+
+Resumable checkpoints free themselves when an output verifies and expire
+after 14 days — but an encode you deliberately abandon (settings
+changed, queue cancelled, disk needed now) should not squat on the disk
+until the GC runs; a 4K movie's checkpoints can be tens of GB.
+
+- **UI: "x RELEASE PARTIALS" button** in the transport row. Reports how
+  many checkpoint sets are held and how much space they occupy, confirms
+  ("Those encodes will restart from zero if you ever run them again.
+  Finished outputs are not touched."), then deletes the lot. Disabled
+  while a queue runs, and the handler refuses if a worker is live —
+  dropping an ACTIVE encode's cache mid-file would strand its partial
+  work silently.
+- **CLI: `--release`** does the same and exits (usable over ssh to
+  reclaim space without launching the GUI): prints sets + MB freed.
+- Safety by construction: only paths inside
+  `~/.cache/OpenTranscode/resume/` are touched — outputs, sources, and
+  worker temp dirs are never on that path.
+
+### Tests
+- `tests/test_resume_features.py` (+7): stats count sets and bytes,
+  release empties the cache and reports, sibling directories survive
+  (safety), `--release` parsing, `run_release()` output for populated
+  and empty caches, and `main(['--release'])` dispatch without a GUI.
+
+## [4.13.0] — 2026-09-29
+
+### Added — resumable transcodes (finish where it left off)
+
+**Long CPU encodes now checkpoint their progress, so an interrupted run
+— STOP, per-file timeout, crash, OOM kill, power loss — finishes from
+where it stopped on the next run instead of restarting a multi-hour
+encode from zero.** ffmpeg cannot append to a partial file, so the CPU
+ffmpeg path encodes eligible files as timed video segments (default
+10-minute checkpoints) plus one audio pass, all in a persistent cache
+(`~/.cache/OpenTranscode/resume/<key>/`):
+
+- The cache key binds the source (path, size, mtime) AND the exact
+  encode settings (encoder, CRF, preset, audio profile, container,
+  scale, loudness target) — a settings change or a re-downloaded file
+  never resumes stale segments.
+- Finished segments are validated before reuse (duration in range,
+  video codec matches, tail not truncated — a segment cut off mid-write
+  still has valid headers, so the same completeness probe as
+  skip-existing applies). Invalid or missing segments re-encode; the
+  audio pass is likewise validated and re-encoded once if stale.
+- Assembly is stream-copy concat (+ audio, chapters from source), so
+  the finished output is byte-equivalent in substance to a monolithic
+  encode — at a 240-frame GOP, 10-minute boundaries are invisible.
+- The cache is released the moment the output verifies (or is wiped if
+  verification rejects it), and unused caches are GC'd after 14 days.
+- Per-segment timeout means the 24h safety net now applies to each
+  checkpoint, not the whole file — a timeout keeps every finished
+  segment and the next run resumes at the failed one.
+- Eligibility: CPU ffmpeg path (GPU encodes finish in minutes; av1an
+  has its own chunking), containers MKV/MP4/WebM (OGV/IAMF excluded),
+  sources with duration ≥ 2× the segment length; everything else falls
+  back to the monolithic encode unchanged. An assembly failure wipes
+  the cache and falls back to monolithic rather than failing the file.
+- Controls: on by default; `--no-resume` or the "Resumable
+  (checkpoints)" UI checkbox (pre-unchecked by the flag);
+  `--resume-segment SECONDS` (default 600, floor 30).
+
+Verified end-to-end with real encodes: interrupt on segment 2 →
+segment 1 + audio survive → the next run logs "Resume: 1/3 segments
+already encoded", completes, and releases the cache; a segment timeout
+keeps earlier segments; a truncated (crash-mid-write) segment fails
+validation and is re-encoded.
+
+### Added — quality-of-use upgrades
+
+- **Live encode progress, even in quiet mode.** ffmpeg's `time=` stats
+  are parsed during the encode and one line per 30s shows percent,
+  position/total, and ETA — `21.0%  (0:21 / 1:40), ETA ~3:45`. A
+  multi-hour encode no longer looks hung between its start banner and
+  its status line. During a resumed encode the percentage accounts for
+  the already-finished segments.
+- **Session log file.** Every line shown in the UI is teed to
+  `~/.local/state/OpenTranscode/logs/session-<timestamp>.log`
+  (rotating, last 10 kept; the path is announced in the log at
+  launch). A finished or crashed session finally leaves a diagnosable
+  transcript — the "no evidence after the fact" problem behind this
+  whole debugging saga.
+- **Failure roll-up at QUEUE COMPLETE.** The summary now lists each
+  failed file with its reason (`movie.mkv — timeout (exceeded 86400s
+  limit)`), capped at 10 with a pointer to the log — no more scrolling
+  back through hundreds of lines to collect the causes.
+
+### Tests
+- `tests/test_resume_features.py` (23): CLI/launch plumbing, segment
+  plan math, cache keying (source + settings + content changes), GC by
+  age, progress regex and H:MM:SS formatting, SessionLog write +
+  rotation + unwritable-state safety, failure-record dedupe, and real
+  ffmpeg end-to-end: full run releases the cache, interrupt → resume
+  reuses the finished segment, timeout keeps earlier segments,
+  truncated segment re-encoded.
+
+## [4.12.0] — 2026-09-29
+
+### Fixed — libopus rejects DTS/EAC3/AC3 surround audio (the movie-file killer)
+
+**Root cause of "≥1.7GB files fail": audio codec, not size.** DTS, EAC3
+and AC3 — the standard audio tracks on multi-GB movie rips — all decode
+to the `5.1(side)` channel layout, and libopus rejects every side layout
+outright:
+
+```
+[libopus] Invalid channel layout 5.1(side) for specified mapping family -1.
+[aost#0:1/libopus] Terminating thread with return code -22 (Invalid argument)
+Conversion failed!   → whole file FAILS, rc=234
+```
+
+ffmpeg does not auto-insert the layout conversion for libopus, so with
+the default Opus profile every movie with DTS/EAC3/AC3 audio failed
+while small AAC/phone files passed — reading exactly like a
+"large files fail" size bug. (Verified with the project ffmpeg build
+9.0.2: a generated DTS 5.1 source reproduced the hard failure; a real
+2.0GB H.264+AAC source encoded fine, confirming size itself was never
+the trigger.) The old last-300-chars error snippet showed a progress
+line for these failures, hiding the actual reason.
+
+Fix: the audio filter chain now leads with
+`aformat=channel_layouts=mono|stereo|5.1|7.1` for libopus profiles
+(`OPUS_LAYOUT_FILTER`). swresample inserts the layout conversion
+(5.1(side)→5.1, 5.0→5.1, 6.1→7.1; 7.1 preserved; mono/stereo inputs
+pass through untouched — no resampler, no quality loss). libvorbis and
+FLAC accept 5.1(side) natively and get no filter. The guard composes
+with the loudness volume filter into a single comma-joined `-af` on
+both the ffmpeg and av1an paths. Verified end-to-end: DTS 5.1, EAC3
+5.1, and DVD-VOB (MPEG-2 + AC3 5.1(side) + nav stream) sources now
+encode to Opus 5.1 48kHz.
+
+### Fixed — the "large files still fail on CPU-only runs" poison chain
+
+Reported symptom: on a machine with no usable GPU encoder (CPU-only,
+ffmpeg path), files around 1.7GB and larger fail while smaller ones
+succeed. Investigation with real >1.7GB and 2-hour sources showed the
+encode pipeline itself is size-clean (a 2.0GB source encoded OK); the
+failures come from an interruption + skip-existing chain that only the
+long/big cohort ever hits:
+
+1. **The per-file TIMEOUT path left the partial output on disk** (the
+   v4.7.1 partial-output cleanup covered the rc!=0 and STOP paths but
+   missed timeout). A 24h timeout is reachable on CPU for long movies —
+   the 4.8.2 quality defaults (CRF 26) plus a one-preset-too-slow SVT
+   mapping (below) push multi-hour sources right up against it; OOM
+   kills and power loss leave the same residue.
+2. **skip-existing then treats the partial as a finished archive
+   forever.** A truncated output still probes as the right codecs, and
+   an MKV cut mid-write reports its FULL claimed duration in the header
+   (verified against a live mid-encode file) — so the codec/duration
+   checks pass and every later run prints "SKIP (already av1/opus)" on
+   a broken file. No pipeline fix re-encodes it; to the user the large
+   files "still fail" across versions.
+
+Fixes:
+
+- **Timeout paths now unlink the partial output** (ffmpeg and av1an),
+  with an actionable FAIL message pointing at `--timeout SECONDS`.
+- **skip-existing is truncation-aware.** `_output_already_encoded`
+  gains a completeness gate: duration ≥95% of source where both probe,
+  plus a tail-packet probe (`_probe_tail_packets` seeks ~3s before the
+  claimed end and verifies data is actually there). The tail probe is
+  the only reliable truncation signal for Matroska — verified against
+  complete outputs, an externally truncated MKV, a live mid-write MKV,
+  and a truncated faststart MP4 (whose intact moov advertises the full
+  duration with no demuxer warning; caught via a head-vs-tail control
+  probe). Truncated leftovers are now re-encoded instead of skipped,
+  healing runs whose outputs were already poisoned.
+- **SVT-AV1 preset mapping uses ceil()** to hit its four documented
+  anchor points (8→0, 6→4, 4→7, 2→10). Python's banker's rounding
+  snapped Medium(6) to SVT preset 3 instead of the documented 4 —
+  roughly 30% slower encodes on the default CPU path, which is exactly
+  what pushed long movies toward the timeout. Verified empirically:
+  same machine, 2h source, preset 4 finishes materially faster.
+- **Loudnorm analysis budget scales with content duration.** The flat
+  120s cap timed out on every source longer than ~1h40m (measured: a
+  2h stereo-AAC source needs ~140s even on a 28-thread Xeon at 51x
+  realtime — the filter resamples to 192 kHz internally), silently
+  degrading the whole movie cohort to the static knob gain. The budget
+  is now `max(120, duration/30 + 60)`, capped at 1800s.
+- **ffmpeg error snippets strip progress-stat lines.** The old
+  last-300-chars of stderr on a long encode was a `frame= ... time=`
+  progress line, hiding the actual error ("No space left on device"
+  and friends). `_ffmpeg_error_tail` drops `frame=`/`size=` lines
+  before taking the tail.
+
+### Tests
+- `tests/test_partial_output_poison.py` (18): preset-mapping anchors,
+  error-tail filtering, timeout-path unlink on both encode paths,
+  truncation-aware skip-existing against real complete/truncated/
+  mid-write MKV and faststart-MP4 files, loudnorm budget scaling
+  (2h ≥300s, short file keeps 120s, pathological cap 1800s), and the
+  libopus layout guard — a real DTS 5.1 source encoding to Opus 5.1
+  (and via Vorbis, which must stay filter-free), plus command-shape
+  tests (filter present for Opus, absent for Vorbis, loudness volume
+  composed into a single `-af`).
+
 ## [4.11.0] — 2026-09-27
 
 ### Changed — the application is one file
@@ -146,7 +474,7 @@ All notable changes to OpenTranscode. Versions follow semantic versioning.
   fail at encode time).
 - **Container-compatibility rules** (all verified with live ffmpeg 7.x
   mux attempts): Theora + MP4/WebM → INCOMPATIBLE (the muxers reject
-  it); Theora + MKV → WARNING (valid but OGV is canonical — a real
+  it); Theora + MKV → WARNING (valid but OGV is the native container — a real
   encode was confirmed to work); any other video codec + OGV →
   INCOMPATIBLE (the Ogg muxer only takes Theora video). Opus, Vorbis
   and FLAC all mux cleanly into OGG; IAMF stays INCOMPATIBLE via the

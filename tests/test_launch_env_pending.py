@@ -81,14 +81,20 @@ class TestPendingFlagStore:
         master._flush_cli_flags()
         assert master.env.av1an_flags == {}
 
-    def test_last_write_wins_and_flush_drains(self, opentranscode_module):
+    def test_last_write_wins_and_flush_reapplies(self, opentranscode_module):
+        # v4.14.1: overrides are durable — the env is re-probed after a
+        # from-git rebuild, and the re-probe must not silently revert
+        # the session's CLI choices. Flush therefore keeps the store; a
+        # second flush (the re-probe) re-applies the same values.
         master = _bare_master(opentranscode_module)
         master.env = _StubEnv()
         master._set_cli_flag("engine", "cpu")
         master._set_cli_flag("engine", "hybrid")
         master._flush_cli_flags()
         assert master.env.av1an_flags["engine"] == "hybrid"
-        assert master._pending_av1an_flags == {}
-        # A second flush with no new pending writes changes nothing.
+        assert master._pending_av1an_flags["engine"] == "hybrid"
+        # A second flush over a FRESH probe (the rebuild case) re-applies
+        # the override the new probe would otherwise have dropped.
+        master.env = _StubEnv()
         master._flush_cli_flags()
         assert master.env.av1an_flags["engine"] == "hybrid"

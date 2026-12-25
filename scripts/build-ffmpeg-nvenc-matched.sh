@@ -40,14 +40,24 @@ else
     # prints (or run `nvidia-smi` — 580/550/etc. drivers ↔ gen 13.0/12.2).
     read -rp "NVENC API gen to build against (e.g. 13.0): " GEN
 fi
-HEADERS_TAG="n${GEN}.19.1"   # any n<GEN>.* tag provides that gen
 mkdir -p "$BUILD_DIR"
 
-echo "==> nv-codec-headers $HEADERS_TAG → $PREFIX"
+echo "==> nv-codec-headers (gen ${GEN}) → $PREFIX"
 if [[ ! -d "$BUILD_DIR/nv-codec-headers" ]]; then
     git clone --quiet https://github.com/FFmpeg/nv-codec-headers.git "$BUILD_DIR/nv-codec-headers"
 fi
-git -C "$BUILD_DIR/nv-codec-headers" fetch --quiet --depth 1 origin tag "$HEADERS_TAG" || true
+# Resolve the newest n<GEN>.* tag instead of guessing a patch version:
+# any n<GEN>.* tag provides that API gen, and hardcoding one (n13.0.19.1)
+# broke whenever upstream cut a different patch level.
+git -C "$BUILD_DIR/nv-codec-headers" fetch --quiet --depth 1 origin \
+    "refs/tags/n${GEN}.*:refs/tags/n${GEN}.*" || true
+HEADERS_TAG=$(git -C "$BUILD_DIR/nv-codec-headers" tag --list "n${GEN}.*" \
+    | sort -V | tail -1)
+if [[ -z "$HEADERS_TAG" ]]; then
+    echo "FATAL: no nv-codec-headers tag matches n${GEN}.* — is ${GEN} a real NVENC API gen?" >&2
+    exit 1
+fi
+echo "    using tag $HEADERS_TAG"
 git -C "$BUILD_DIR/nv-codec-headers" checkout --quiet "$HEADERS_TAG"
 make -C "$BUILD_DIR/nv-codec-headers" install "PREFIX=$PREFIX" >/dev/null
 
@@ -58,15 +68,14 @@ if [[ ! -d "$BUILD_DIR/src" ]]; then
 fi
 
 CONF_ARGS="${BASE_CONF:-}"
-if [[ -z "$CONF_ARGS" && -x /usr/bin/ffmpeg ]]; then
+if [[ -z "$CONF_ARGS" ]] && command -v ffmpeg >/dev/null; then
     # Copy the distro build's feature set so the result is a drop-in.
-    CONF_ARGS=$(/usr/bin/ffmpeg -version 2>/dev/null | sed -n 3p | sed 's/^configuration: //')
+    CONF_ARGS=$(ffmpeg -version 2>/dev/null | sed -n 3p | sed 's/^configuration: //')
 fi
 if [[ -z "$CONF_ARGS" ]]; then
     CONF_ARGS="--enable-gpl --enable-libx264 --enable-libx265 --enable-libvpx --enable-libsvtav1 --enable-libopus --enable-libvorbis --enable-libdav1d"
 fi
-CONF_ARGS=${CONF_ARGS/--prefix=*\/usr /}          # strip distro prefix
-CONF_ARGS=$(echo "$CONF_ARGS" | sed 's/--prefix=[^ ]*//')
+CONF_ARGS=$(echo "$CONF_ARGS" | sed 's/--prefix=[^ ]*//g')  # strip distro prefix
 # --enable-rpath is CRITICAL: without it the installed binary resolves its
 # SONAME libs (libavcodec.so etc.) from /usr/lib — the DISTRO build — and
 # silently keeps demanding the newer NVENC API. rpath pins it to

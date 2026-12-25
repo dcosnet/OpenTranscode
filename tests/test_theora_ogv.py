@@ -225,7 +225,7 @@ class TestTheoraCompatRules:
 
     def test_theora_in_mkv_is_warning_not_block(self):
         # MKV really can hold Theora (verified with a live encode), so it
-        # must NOT hard-block — just advise OGV as the canonical pairing.
+        # must NOT hard-block — just advise OGV as the native pairing.
         master, _ = _make_master_for_compat(
             _codec_idx("libtheora"), _audio_idx("libvorbis"),
             _container_idx("mkv"),
@@ -236,7 +236,7 @@ class TestTheoraCompatRules:
         assert not any(w.startswith("INCOMPATIBLE:") for w in warnings)
 
     def test_theora_in_ogv_is_clean(self):
-        # The canonical pairing (with Ogg-native audio) fires no rule.
+        # The native pairing (with Ogg-native audio) fires no rule.
         master, _ = _make_master_for_compat(
             _codec_idx("libtheora"), _audio_idx("libvorbis"),
             _container_idx("ogv"),

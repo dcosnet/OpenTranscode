@@ -202,7 +202,7 @@ def test_flac_in_webm_warning(opentranscode_module):
 def test_vp9_in_mp4_warning(opentranscode_module):
     """Rule 5: VP9 + MP4 -> WARNING.
 
-    VP9 in MP4 has uneven player support — WebM is the canonical VP9
+    VP9 in MP4 has uneven player support — WebM is the native VP9
     container.
     """
     master = _make_master_for_compat(

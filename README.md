@@ -47,12 +47,13 @@ this README describes it.
 
 ```bash
 python open-transcode.py             # launches the GUI — that's it
+python open-transcode.py --dry-run   # probe the environment, no window
 ```
 
-CLI entry points (`--version`, `--dry-run`, `--verify-only`, flag
-overrides) are library access on the inlined `main()` /
-`build_parser()` — the script itself opens the GUI directly and
-ignores arguments.
+The flags in the CLI reference below work on the script directly.
+`--version`, `--dry-run`, `--verify-only` and `--release` print and exit;
+the rest set the GUI's starting options. Unknown arguments go to Qt
+(`-style`, `-platform`).
 
 ## Usage
 
@@ -133,7 +134,7 @@ and audio streams, plus resolution when scaling is requested.
 
 Output names are built from the scrubbed source title plus this app's
 own markers: `<clean-title>[_<w>x<h>]_archived.<ext>`. The scrub
-(`opentranscode/title_clean.py`) removes:
+(the `clean_title` function inlined in open-transcode.py) removes:
 
 - **Codec tags** — video (`x264`, `h.265`, `hevc`, `xvid`, `divx`,
   `theora`, `av1`, …), audio (`ac3`, `dts`, `aac`, `flac`, …) and
@@ -180,6 +181,52 @@ For 30GB+ BluRay rips:
   on high-bitrate sources — duration check is the real gate)
 - **Disk-space warnings** — severe warnings (free space below the source
   size on the output or temp partition) are user-facing even in quiet mode
+- **Interrupted-encode recovery** (v4.12.0) — if an encode is killed by
+  the timeout, OOM, or power loss, the partial output is removed (timeout
+  path) and skip-existing verifies completeness before trusting any
+  existing output: duration ≥95% of source plus a tail-packet probe that
+  detects truncated files even when the container header still claims the
+  full duration (Matroska does). Poisoned partials from older runs are
+  re-encoded instead of being skipped forever.
+- **Duration-scaled loudnorm analysis** (v4.12.0) — the per-file loudness
+  pass budgets `duration/30 + 60` seconds (min 120s, max 1800s); the old
+  flat 120s cap silently degraded every source longer than ~1h40m to the
+  static knob gain.
+- **Surround-audio layout guard for Opus** (v4.12.0) — DTS, EAC3 and AC3
+  audio (the standard tracks on multi-GB movie rips) decode to the
+  `5.1(side)` channel layout, which libopus rejects outright ("Invalid
+  channel layout 5.1(side)") — the whole file failed while small AAC
+  files passed, reading exactly like a large-file bug. Opus profiles now
+  prepend `aformat=channel_layouts=mono|stereo|5.1|7.1` so swresample
+  converts the layout (side→back surrounds); stereo/mono sources pass
+  through untouched. Vorbis and FLAC accept side layouts natively and
+  are not filtered.
+- **RELEASE PARTIALS** (v4.14.0) — a transport-row button (and
+  `--release` CLI mode) abandons every interrupted-encode checkpoint on
+  demand: reports the count and disk held, confirms, then deletes the
+  cache. For encodes you deliberately gave up on instead of waiting for
+  the 14-day expiry. Refuses to run while a queue is active; finished
+  outputs are never touched.
+- **Resumable checkpoints** (v4.13.0) — the CPU ffmpeg path encodes
+  long files as timed segments (10-minute default) plus one audio pass
+  in `~/.cache/OpenTranscode/resume/`. An interrupted encode — STOP,
+  timeout, crash, power loss — finishes from where it stopped on the
+  next run; finished segments are validated (duration, codec, tail
+  completeness) and reused, the rest re-encode, and the pieces are
+  stream-copy concatenated. The cache is keyed on the source AND the
+  encode settings, released as soon as the output verifies, and GC'd
+  after 14 days unused. On by default; disable with `--no-resume` or
+  the "Resumable (checkpoints)" checkbox; tune granularity with
+  `--resume-segment SECONDS`.
+- **Live progress lines** (v4.13.0) — during encodes one line per 30s
+  shows percent, position and ETA (`21.0%  (0:21 / 1:40), ETA ~3:45`),
+  even in quiet mode; resumed encodes account for finished segments.
+- **Session log file** (v4.13.0) — everything shown in the UI is teed
+  to `~/.local/state/OpenTranscode/logs/session-<timestamp>.log`
+  (rotating, last 10 kept) so failures stay diagnosable after the
+  window closes.
+- **Failure roll-up** (v4.13.0) — QUEUE COMPLETE lists each failed file
+  with its reason instead of forcing a scroll back through the log.
 
 The per-file timeout is configurable (24h default).
 
@@ -241,14 +288,15 @@ When av1an fails per-file, the code automatically falls back to ffmpeg
 for that file. When av1an fails systematically (VSScript API mismatch,
 missing encoder), the queue aborts with an actionable diagnostic.
 
-## CLI reference (library access — the script opens the GUI directly)
+## CLI reference
 
 ```
-opentranscode [--version] [--dry-run] [--verify-only PATH] [--force]
-              [--engine {auto,gpu,cpu,hybrid}]
-              [--chunk-method METHOD] [--max-workers N] [--threads-per-worker N]
-              [--use-av1an] [--verbose] [--skip-existing | --force-reencode]
-              [--timeout SECONDS]
+open-transcode.py [--version] [--dry-run] [--verify-only PATH] [--force]
+                  [--engine {auto,gpu,cpu,hybrid}] [--gpu-profile KEY]
+                  [--chunk-method METHOD] [--max-workers N] [--threads-per-worker N]
+                  [--use-av1an] [--verbose] [--skip-existing | --force-reencode]
+                  [--timeout SECONDS] [--no-resume] [--resume-segment SECONDS]
+                  [--inline-scale] [--release]
 ```
 
 | Flag | Default | Description |
@@ -258,6 +306,7 @@ opentranscode [--version] [--dry-run] [--verify-only PATH] [--force]
 | `--verify-only PATH` | — | Re-verify an existing output file |
 | `--force` | off | Skip ffprobe pre-validation |
 | `--engine` | auto | `auto` = NVENC GPU encoder when the live encode test passes, else CPU; `gpu` = force NVENC; `cpu` = force software encoders |
+| `--gpu-profile KEY` | auto | Force a GPU capability profile (auto-detect by default; extends the rebuild dependency tree with that GPU's packages) |
 | `--chunk-method METHOD` | auto | Force av1an chunk method (select, hybrid, ffms2, lsmash, bestsource, dgdecnv) |
 | `--max-workers N` | auto | Cap chunk-parallel worker count |
 | `--threads-per-worker N` | auto | Per-encoder thread cap |
@@ -265,7 +314,11 @@ opentranscode [--version] [--dry-run] [--verify-only PATH] [--force]
 | `--verbose` | off | Full tech-detail log output |
 | `--skip-existing` | on | Skip files whose output has matching codec |
 | `--force-reencode` | off | Re-encode everything |
-| `--timeout SECONDS` | 86400 | Per-file encode timeout (24h default) |
+| `--timeout SECONDS` | 86400 | Per-file encode timeout (24h default; 0 = no timeout) |
+| `--inline-scale` | off | av1an path: pass the scale filter inline via `--ffmpeg-filter-args` instead of a CRF-16 intermediate (saves disk + an encode pass on ≥10GB sources) |
+| `--no-resume` | off | Disable resumable checkpoint encoding — interrupted encodes restart from zero |
+| `--resume-segment SECONDS` | 600 | Checkpoint segment length for resumable encoding (floor 30s) |
+| `--release` | — | Delete every interrupted-encode checkpoint and exit (abandon partial transcodes; CLI form of the RELEASE PARTIALS button) |
 
 ## Architecture
 
@@ -275,7 +328,7 @@ open-transcode.py        # THE application — single self-contained file
                          #    encoder worker, env probe, UI, rebuild builder)
 pyproject.toml           # Project metadata + tool config (nothing to install)
 pytest.ini               # Test suite configuration
-tests/                   # 300+ tests; conftest.py loads the single file
+tests/                   # 350+ tests; conftest.py loads the single file
 scripts/                 # Helper: matched-NVENC ffmpeg build script
 ```
 
@@ -318,17 +371,18 @@ The codebase follows:
 - **MISRA** (where applicable to Python) — single exit point per function
   where practical, no early returns from `try` blocks without cleanup
 - **Unix philosophy** — decision forks step down (guard, guard, main
-  path) and each module does one thing (`title_clean.py` scrubs titles,
-  `codec_profiles.py` holds the profile tables); preference for
+  path) and each section does one thing (the `title_clean` section
+  scrubs titles, the `codec_profiles` section holds the profile
+  tables); preference for
   table-driven dispatch over nested `if` ladders and comprehensions
   over accumulation loops where side effects allow
 - **Comment voice** — comments state decisions, not history; wording
-  like "restored" or "brought back" does not appear in code or docs
+  that narrates history does not appear in code or docs
 
 ## Testing
 
 ```bash
-python -m pytest tests/ -q          # 315 tests, ~50s
+python -m pytest tests/ -q          # 363 tests, ~2 min
 python -m pytest tests/ -v          # verbose
 python -m pytest tests/ -k "skip_existing"  # subset
 ```

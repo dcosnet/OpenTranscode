@@ -123,8 +123,7 @@ def opentranscode_module():
 #   - "[h264 @ ...] error while decoding MB" (decoder failing mid-GOP)
 #   - "SUMMARY" + "Average Speed" (SVT-AV1's per-chunk summary block,
 #     printed because the encoder ran briefly on partial data before the
-#     pipe broke — this previously triggered the v6-03 "concat failure"
-#     misdiagnosis)
+#     pipe broke — it looks like a "concat failure" but is not one)
 # ─────────────────────────────────────────────────────────────────────────────
 _Y4M_BREAK_STDERR = (
     "INFO encode_file: av1an_core::context: Input: 1920x1080 @ 29.763 fps, YUVJ420P, SDR\n"

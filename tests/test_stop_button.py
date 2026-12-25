@@ -90,9 +90,11 @@ def test_stop_terminates_subprocess(opentranscode_module, monkeypatch):
 
     # First proc.wait (after SIGTERM) raises TimeoutExpired -> triggers
     # the SIGKILL escalation branch. Second proc.wait (after SIGKILL)
-    # returns None (process reaped).
+    # returns None (process reaped). Third proc.wait is the post-loop
+    # zombie reaping pass (v4.14.1) — also returns None.
     fake_proc.wait.side_effect = [
         subprocess.TimeoutExpired(cmd=["test"], timeout=5),
+        None,
         None,
     ]
 
