@@ -6,7 +6,7 @@
 
 [project]
 name = "opentranscode"
-version = "4.14.2"
+version = "4.14.3"
 description = "Open-source batch video transcoder (ffmpeg/av1an) with a PySide6 GUI — single-file application"
 readme = "README.md"
 requires-python = ">=3.12"

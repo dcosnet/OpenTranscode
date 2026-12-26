@@ -17,7 +17,7 @@ Author: Jeremy Anderson — https://dcos.net — info@dcos.net
 License: AGPL-3.0
 """
 
-__version__ = "4.14.2"
+__version__ = "4.14.3"
 __author__ = "Jeremy Anderson"
 __website__ = "https://dcos.net"
 __email__ = "info@dcos.net"

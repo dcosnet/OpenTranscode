@@ -2,6 +2,16 @@
 
 All notable changes to OpenTranscode. Versions follow semantic versioning.
 
+## [4.14.3] — 2026-12-26
+
+### Fixed
+- **LICENSE carries the license.** The file held only the AGPL title, the
+  FSF copyright line and the "this program is free software" notice,
+  pointing to gnu.org for the terms. The AGPL requires the full text to
+  travel with the program; LICENSE is now the complete GNU Affero General
+  Public License version 3. The project stays AGPL-3.0-or-later, as
+  pyproject.toml and the README state.
+
 ## [4.14.2] — 2026-12-19
 
 ### Fixed
