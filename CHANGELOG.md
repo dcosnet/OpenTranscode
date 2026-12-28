@@ -2,6 +2,11 @@
 
 All notable changes to OpenTranscode. Versions follow semantic versioning.
 
+## [4.14.4] — 2026-12-26
+
+### Changed
+- CHANGELOG: the 4.14.2 wording entry is reworded.
+
 ## [4.14.3] — 2026-12-26
 
 ### Fixed
@@ -24,9 +29,8 @@ All notable changes to OpenTranscode. Versions follow semantic versioning.
   parser does not know (`-style`, `-platform`) still reach Qt.
 
 ### Changed
-- Comments state what the code does instead of narrating fixes; "canonical"
-  replaced throughout (OGV/WebM are the *native* containers in the
-  compatibility messages).
+- Comments state what the code does; OGV/WebM are the *native*
+  containers in the compatibility messages.
 - README: CLI section describes the script itself.
 
 ## [4.14.1] — 2026-09-30
